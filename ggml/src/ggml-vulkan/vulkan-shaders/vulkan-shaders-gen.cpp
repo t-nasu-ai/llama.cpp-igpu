@@ -559,30 +559,11 @@ void process_shaders() {
                           merge_maps(merge_maps(merge_maps(merge_maps(base_dict, d_dict), dict), b_dict), sub_dict));
         };
 
-        for (const auto& [b_sfx, b_dict] : std::map<std::string, std::map<std::string, std::string>>{
-                {"f32", {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}},
-                {"f16", {{"B_TYPE", "float16_t"}, {"B_TYPEV2", "f16vec2"}, {"B_TYPEV4", "f16vec4"}}}}) {
-            for (const auto& d_sfx : {"f32", "bf16"}) {
-                for (const auto& sub_sfx : {"", "_subgroup", "_subgroup_no_shmem"}) {
-                    dmmv_spv(b_sfx, d_sfx, sub_sfx, b_dict, false, "");
-                    if (tname == "mxfp4" || tname == "nvfp4") {
-                        dmmv_spv(b_sfx, d_sfx, sub_sfx, b_dict, false, "_ocp");
-                    } else if (tname == "f8_e4m3" || tname == "bf16") {
-                        dmmv_spv(b_sfx, d_sfx, sub_sfx, b_dict, false, "_native");
-                    }
-                }
-            }
-        }
-        for (const auto& d_sfx : {"f32", "bf16"}) {
-            for (const auto& sub_sfx : {"", "_subgroup", "_subgroup_no_shmem"}) {
-                dmmv_spv("f32", d_sfx, sub_sfx, {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}, true, "");
-                if (tname == "mxfp4" || tname == "nvfp4") {
-                    dmmv_spv("f32", d_sfx, sub_sfx, {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}, true, "_ocp");
-                } else if (tname == "f8_e4m3" || tname == "bf16") {
-                    dmmv_spv("f32", d_sfx, sub_sfx, {{"B_TYPE", "float"}, {"B_TYPEV2", "vec2"}, {"B_TYPEV4", "vec4"}}, true, "_native");
-                }
-            }
-        }
+        // mul mat vec with integer dot product
+        if (is_legacy_quant(tname) || tname == "mxfp4" || is_k_quant(tname) || tname == "iq1_s" || tname == "iq1_m" || tname == "iq4_xs" || tname == "iq4_nl" || tname == "iq2_s" || tname == "iq3_s") {
+            string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}}));
+            string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD", "1"}}));
+            string_to_spv("mul_mat_vec_" + tname + "_q8_1_f32_subgroup_no_shmem", "mul_mat_vecq.comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float"}, {"FLOAT_TYPE", "float"}, {"FLOAT_TYPEV2", "vec2"}, {"ACC_TYPE", "float"}, {"USE_SUBGROUP_ADD_NO_SHMEM", "1"}}));
 
         if (has_mmvq_shader(tname)) {
             auto const &mmvq_spv = [&](const std::string& d_sfx, const std::string& sub_sfx, bool id) {
@@ -1157,22 +1138,54 @@ void write_output_files(const char * header, const char * source) {
         src << "};\n";
     };
 
-    for (const auto & tname : type_names) {
-        write_mat_vec_shaders(tname, "f32", false, "");
-        write_mat_vec_shaders(tname, "f16", false, "");
-        write_mat_vec_shaders(tname, "f32", true, "");
-        if (has_mmvq_shader(tname)) {
-            write_mat_vec_shaders(tname, "q8_1", false, "");
-            write_mat_vec_shaders(tname, "q8_1", true, "");
+    for (const std::string btype : {"f16", "f32", "q8_1"}) {
+        for (const auto & type : type_names) {
+            if (btype == "q8_1" && !is_legacy_quant(type) && type != "mxfp4" && !is_k_quant(type) && type != "iq1_s" && type != "iq1_m" && type != "iq4_xs") {
+                continue;
+            }
+            write_dmmv(type, btype, false, false);
+            if (btype != "f16") {
+                write_dmmv(type, btype, true, false);
+            }
+            if (btype != "q8_1" && (type == "mxfp4" || type == "nvfp4")) {
+                write_dmmv(type, btype, false, true);
+                if (btype == "f32") {
+                    write_dmmv(type, btype, true, true);
+                }
+            }
+            if (t0 == 1) {
+                data << "};\n";
+                len  << "};\n";
+            }
         }
-        if (tname == "mxfp4" || tname == "nvfp4") {
-            write_mat_vec_shaders(tname, "f32", false, "_ocp");
-            write_mat_vec_shaders(tname, "f16", false, "_ocp");
-            write_mat_vec_shaders(tname, "f32", true, "_ocp");
-        } else if (tname == "f8_e4m3" || tname == "bf16") {
-            write_mat_vec_shaders(tname, "f32", false, "_native");
-            write_mat_vec_shaders(tname, "f16", false, "_native");
-            write_mat_vec_shaders(tname, "f32", true, "_native");
+        src << data.str();
+        src << len.str();
+    }
+
+    std::vector<std::string> btypes = {"f16", "f32"};
+
+    btypes.push_back("q8_1");
+
+    for (const std::string& btype : btypes) {
+    for (const auto& tname : type_names) {
+        if (btype == "q8_1" && !is_legacy_quant(tname) && tname != "mxfp4" && !is_k_quant(tname) && tname != "iq1_s" && tname != "iq1_m" && tname != "iq4_xs" && tname != "iq4_nl" && tname != "iq2_s" && tname != "iq3_s") {
+            continue;
+        }
+        hdr << "extern const void * arr_dmmv_"   << tname << "_" << btype << "_f32_data[3];\n";
+        hdr << "extern const uint64_t arr_dmmv_" << tname << "_" << btype << "_f32_len[3];\n";
+        if (basename(input_filepath) == "mul_mat_vec.comp") {
+            src << "const void * arr_dmmv_"   << tname << "_" << btype << "_f32_data[3] = {mul_mat_vec_" << tname << "_" << btype << "_f32_data, mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_data, mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_no_shmem_data};\n";
+            src << "const uint64_t arr_dmmv_" << tname << "_" << btype << "_f32_len[3] =  {mul_mat_vec_" << tname << "_" << btype << "_f32_len,  mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_len, mul_mat_vec_"  << tname << "_" << btype << "_f32_subgroup_no_shmem_len};\n";
+        }
+
+        if (btype == "f16") {
+            continue;
+        }
+        hdr << "extern const void * arr_dmmv_id_"   << tname << "_" << btype << "_f32_data[3];\n";
+        hdr << "extern const uint64_t arr_dmmv_id_" << tname << "_" << btype << "_f32_len[3];\n";
+        if (basename(input_filepath) == "mul_mat_vec.comp") {
+            src << "const void * arr_dmmv_id_"   << tname << "_" << btype << "_f32_data[3] = {mul_mat_vec_id_" << tname << "_" << btype << "_f32_data, mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_data, mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_no_shmem_data};\n";
+            src << "const uint64_t arr_dmmv_id_" << tname << "_" << btype << "_f32_len[3] =  {mul_mat_vec_id_" << tname << "_" << btype << "_f32_len,  mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_len, mul_mat_vec_id_"  << tname << "_" << btype << "_f32_subgroup_no_shmem_len};\n";
         }
     }
     hdr.close();
