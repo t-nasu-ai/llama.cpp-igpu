@@ -733,7 +733,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
-#if defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS)
+#if defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ3_XXS)
 // Store one 8-value IQ2 group. The grid values are unsigned, one sign bit per
 // value negates them as (v ^ -s) - -s, which keeps the shader branch-free.
 void iq2_store_group(const uint buf_ib, const uint iqs, const uvec2 grid, const uint signs) {
@@ -919,6 +919,35 @@ void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
 void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
     cache_a[reg_ib].dm = buf_a[buf_ib].dm;
 
+#if defined(DATA_A_IQ3_XXS)
+// One 8-value IQ3_XXS group: two grid indices of 4 values each; 7 sign bits per
+// group and one 4 bit scale per 32 values in a uint32 after the 64 index bytes
+void block_a_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bool is_in_bounds) {
+    if (is_in_bounds) {
+        const uint ib_k = ib / 8;
+        const uint ib32 = ib % 8;
+
+        const uint aux   = pack32(u16vec2(data_a_packed16[ib_k].qs[32 + 2 * ib32], data_a_packed16[ib_k].qs[32 + 2 * ib32 + 1]));
+        const uint idx   = uint(data_a_packed16[ib_k].qs[4 * ib32 + iqs]);
+        const uint sign7 = bitfieldExtract(aux, 7 * int(iqs), 7);
+        // add the parity bit -> one sign bit per value
+        const uint signs = sign7 | (bitCount(sign7) << 7);
+
+        iq2_store_group(buf_ib, iqs, uvec2(iq3xxs_grid[idx & 0xFF], iq3xxs_grid[idx >> 8]), signs);
+
+        if (iqs == 0) {
+            buf_a[buf_ib].dm = FLOAT_TYPE(float(data_a_packed16[ib_k].d) * (0.25f * float(1 + 2 * (aux >> 28))));
+        }
+    } else {
+        iq_store_empty_group(buf_ib, iqs);
+
+        if (iqs == 0) {
+            buf_a[buf_ib].dm = FLOAT_TYPE(0.0f);
+        }
+    }
+}
+#endif
+
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
         cache_a[reg_ib].qs[iqs] = buf_a[buf_ib].qs[iqs];
     }
@@ -949,7 +978,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 }
 #endif
 
-#if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ1_S)
+#if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ3_XXS)
 // One scale per tile of 32 values.
 void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
     cache_a[reg_ib].dm = buf_a[buf_ib].dm;
