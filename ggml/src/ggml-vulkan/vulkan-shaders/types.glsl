@@ -666,7 +666,9 @@ void init_iq_shmem(uvec3 wgsize)
 #if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
 layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uvec2 iq_grid[]; };
 
-#if defined(DATA_A_IQ2_S) && defined(IQ_GRID_PACKED)
+#if defined(DATA_A_IQ2_S) && defined(IQ_GRID_BUFFER)
+// the grid is read from a storage buffer (see mul_mat_vec_iface.glsl), nothing to keep in shared memory
+#elif defined(DATA_A_IQ2_S) && defined(IQ_GRID_PACKED)
 // 1024 entries x 16 bits (8 two-bit level codes), two entries per word
 shared uint32_t iq2s_grid_p[512];
 #elif defined(DATA_A_IQ2_S)
@@ -768,6 +770,7 @@ struct block_iq2_s_packed16
 };
 
 #if defined(DATA_A_IQ2_S)
+#if !defined(IQ_GRID_BUFFER)
 #define NEEDS_INIT_IQ_SHMEM
 #if defined(IQ_GRID_PACKED)
 // Packed iq2s grid: every grid byte is one of 3 levels {0x08, 0x19, 0x2b}, so an 8-byte entry
@@ -885,6 +888,8 @@ uvec2 iq2s_grid_get(const uint idx) {
 }
 #endif
 
+#endif
+
 #define QUANT_K QUANT_K_IQ2_S
 #define QUANT_R QUANT_R_IQ2_S
 #define A_TYPE block_iq2_s
@@ -894,7 +899,8 @@ uvec2 iq2s_grid_get(const uint idx) {
 #if defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
 layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uint32_t iq_grid[]; };
 
-#if defined(DATA_A_IQ3_S) && defined(IQ_GRID_PACKED)
+#if defined(DATA_A_IQ3_S) && defined(IQ_GRID_BUFFER)
+#elif defined(DATA_A_IQ3_S) && defined(IQ_GRID_PACKED)
 // 512 entries x 12 bits (4 three-bit level codes) stored as 16 bits, two entries per word
 shared uint32_t iq3s_grid_p[256];
 #elif defined(DATA_A_IQ3_S)
@@ -960,6 +966,7 @@ struct block_iq3_s_packed16
 };
 
 #if defined(DATA_A_IQ3_S)
+#if !defined(IQ_GRID_BUFFER)
 #define NEEDS_INIT_IQ_SHMEM
 #if defined(IQ_GRID_PACKED)
 // Packed iq3s grid: every grid byte is an odd level 2*c+1 (c = 0..7), so a 4-byte entry is
@@ -1040,6 +1047,8 @@ void init_iq_shmem(uvec3 wgsize)
 uint32_t iq3s_grid_get(const uint idx) {
     return iq3s_grid[idx];
 }
+#endif
+
 #endif
 
 #define QUANT_K QUANT_K_IQ3_S
