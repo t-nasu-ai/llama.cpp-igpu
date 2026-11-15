@@ -802,7 +802,7 @@ struct vk_device_struct {
     bool mmvq_xe2_tuned;
     // GGML_VK_MMVQ_DEBUG: log once per (op, type, shape) whether a mat-vec took the MMVQ path
     bool mmvq_debug;
-    // IQ2_S / IQ3_S MMVQ: grid tables in a storage buffer, bound as an extra binding, so workgroups do not
+    // IQ2/IQ3 MMVQ: grid tables in a storage buffer, bound as an extra binding, so workgroups do not
     // copy them into shared memory. GGML_VK_MMVQ_IQ_SHMEM=1 selects the shared memory variant instead.
     bool mmvq_iq_shmem;
     // Experimental MMVQ launch-shape overrides (q8_1 mat-vec pipelines), parsed from env at device init:
