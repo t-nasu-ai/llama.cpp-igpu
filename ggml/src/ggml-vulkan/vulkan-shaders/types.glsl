@@ -673,6 +673,8 @@ layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uvec2 iq_grid[]; };
 shared uint32_t iq2s_grid_p[512];
 #elif defined(DATA_A_IQ2_S)
 shared uvec2 iq2s_grid[1024];
+#elif defined(IQ_GRID_BUFFER)
+// IQ2_XS / IQ2_XXS MMVQ: the grid is read from a storage buffer
 #elif defined(DATA_A_IQ2_XS)
 shared uvec2 iq2xs_grid[512];
 #else
@@ -696,6 +698,7 @@ struct block_iq2_xxs_packed16
 };
 
 #if defined(DATA_A_IQ2_XXS)
+#if !defined(IQ_GRID_BUFFER)
 #define NEEDS_INIT_IQ_SHMEM
 void init_iq_shmem(uvec3 wgsize)
 {
@@ -707,6 +710,8 @@ void init_iq_shmem(uvec3 wgsize)
     }
     barrier();
 }
+
+#endif
 
 #define QUANT_K QUANT_K_IQ2_XXS
 #define QUANT_R QUANT_R_IQ2_XXS
@@ -732,6 +737,7 @@ struct block_iq2_xs_packed16
 };
 
 #if defined(DATA_A_IQ2_XS)
+#if !defined(IQ_GRID_BUFFER)
 #define NEEDS_INIT_IQ_SHMEM
 void init_iq_shmem(uvec3 wgsize)
 {
@@ -743,6 +749,8 @@ void init_iq_shmem(uvec3 wgsize)
     }
     barrier();
 }
+
+#endif
 
 #define QUANT_K QUANT_K_IQ2_XS
 #define QUANT_R QUANT_R_IQ2_XS
@@ -905,6 +913,8 @@ layout (binding = IQ_GRID_BINDING) readonly buffer IQGrid { uint32_t iq_grid[]; 
 shared uint32_t iq3s_grid_p[256];
 #elif defined(DATA_A_IQ3_S)
 shared uint32_t iq3s_grid[512];
+#elif defined(IQ_GRID_BUFFER)
+// IQ3_XXS MMVQ: the grid is read from a storage buffer
 #else
 shared uint32_t iq3xxs_grid[256];
 #endif
@@ -926,6 +936,7 @@ struct block_iq3_xxs_packed16
 };
 
 #if defined(DATA_A_IQ3_XXS)
+#if !defined(IQ_GRID_BUFFER)
 #define NEEDS_INIT_IQ_SHMEM
 void init_iq_shmem(uvec3 wgsize)
 {
@@ -937,6 +948,8 @@ void init_iq_shmem(uvec3 wgsize)
     }
     barrier();
 }
+
+#endif
 
 #define QUANT_K QUANT_K_IQ3_XXS
 #define QUANT_R QUANT_R_IQ3_XXS
