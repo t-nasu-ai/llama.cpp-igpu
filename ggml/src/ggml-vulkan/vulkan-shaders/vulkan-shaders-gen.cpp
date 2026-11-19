@@ -996,6 +996,8 @@ void process_shaders() {
     string_to_spv("stream_k_fixup", "mul_mat_stream_k_fixup.comp", {});
     string_to_spv("fa_split_k_reduce", "flash_attn_split_k_reduce.comp", {});
 
+    string_to_spv("fa_decode_ph1_q8_0", "flash_attn_decode_phase_1.comp", {{"DATA_KV_Q8_0", "1"}}, true, true, false, false);
+    string_to_spv("fa_decode_ph2_q8_0", "flash_attn_decode_phase_2.comp", {{"DATA_KV_Q8_0", "1"}}, true, true, false, false);
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
 
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
