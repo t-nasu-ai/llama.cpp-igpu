@@ -10391,9 +10391,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
     const bool is_intel = ctx->device->vendor_id == VK_VENDOR_ID_INTEL;
 
+    // Xe-LPG iGPU with a quantized K (integer dot shader): when the GQA ratio exceeds max_gqa (head size 64:
+    // 4 rows, 8 query heads per KV head), a workgroup still takes a divisor of the query heads of one KV head,
+    // which Intel's scalar path otherwise skips. gpt-oss-20b tg32 at depth 16384, q8_0 cache: 13.05 -> 13.92 t/s;
+    // with f16 it was slower (12.53 -> 11.73), so f16 keeps GQA off. GGML_VK_XE1_FA_NO_GQA_FOLD=1 turns it off.
+    static const bool no_gqa_fold = getenv("GGML_VK_XE1_FA_NO_GQA_FOLD") != nullptr;
+    const bool gqa_fold = !no_gqa_fold && ggml_is_quantized(k_type_eff) && is_intel &&
+                          ctx->device->architecture == vk_device_architecture::INTEL_XE1 && ctx->device->uma;
+
     // Oversized GQA tiles can be slower on Intel's scalar path.
     uint32_t gqa_group = qk_ratio <= max_gqa ? qk_ratio : 1;
-    if (qk_ratio > max_gqa && !(is_intel && tuning_params.path == FA_SCALAR)) {
+    if (qk_ratio > max_gqa && (!(is_intel && tuning_params.path == FA_SCALAR) || gqa_fold)) {
         gqa_group = max_gqa;
         while (qk_ratio % gqa_group != 0) {
             --gqa_group;
