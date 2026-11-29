@@ -461,8 +461,22 @@ one run each:
 - The outputs differ between runs (temperature 1), so t/s follows the mean draft length. One draft + verify step
   takes about 222 ms in both the f16 and the q8_0 run; at this length (up to 7.5k tokens) a q8_0 cache shows no
   speed cost. Prompt processing: 161 t/s (f16), 169 t/s (q8_0).
-- `--spec-draft-n-max 7`: the Vulkan mat-vec takes up to 8 columns, so 7 drafts + 1 stay on the MMVQ path
-  (8 not measured).
+- `--spec-draft-n-max 7`: the Vulkan mat-vec takes up to 8 columns, so 7 drafts + 1 stay on the MMVQ path.
+  Measured (build 20f97df, `--temp 0`, q8_0 KV, 10.3k-token prompt, `--spec-draft-p-min 0.6`, 3 runs each):
+
+  | n-max | tg t/s (3 runs) | median | mean len | draft acceptance | time per draft + verify step |
+  |---|---|---|---|---|---|
+  | 3 | 22.44 / 22.25 / 22.33 | 22.33 | 3.65 | 93.1% | 163 ms |
+  | 5 | 22.67 / 22.77 / 23.44 | 22.77 | 4.83 | 88.2% | 212 ms |
+  | 7 | 22.72 / 22.34 / 23.16 | 22.72 | 5.71 | 84.0% | 251 ms |
+  | 9 | 16.07 / 15.91 / 15.89 | 15.91 | 6.30 | 80.4% | 392 ms |
+
+  3 to 7 are within the noise: each extra draft adds about 20 ms per step (MTP head and output layer, wider
+  verify), and the longer mean length pays for it. With 9 drafts the verify batch has 10 tokens and leaves the
+  mat-vec path, the step time jumps by 140 ms and t/s drops 30%. 3, 5 and 7 give byte-identical outputs
+  (1562 tokens), 9 a different one (1626 tokens; other kernels, other rounding). Keep n-max at 7 or below
+  (8 not measured, its verify batch of 9 is past the same limit). The MTP head of `qwen35` models is one trained
+  head used again for each draft, so n-max is not capped by a head count.
 
 ### Long context prefill on Meteor Lake (flash attention)
 
