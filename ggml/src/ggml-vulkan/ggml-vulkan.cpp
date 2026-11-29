@@ -2176,7 +2176,9 @@ static void ggml_vk_conv_halo_cm1_tile(uint32_t bs_k, uint32_t nt, uint32_t fn, 
 static uint32_t ggml_vk_xe2_mmvq_rows(ggml_type t, bool id) {
     switch (t) {
         case GGML_TYPE_Q2_K: return id ? 8 : 4;
-        case GGML_TYPE_Q3_K: return 4;
+        // Q3_K dense: one subgroup with 2 rows (see mmvq_large_wg), Gemma-4 31B UD-Q3_K_XL (k=5376):
+        // Q3_K mat-vecs 78.1 -> 71.5 ms per token, tg64 5.19 -> 5.33; Qwen3.8-27B UD-Q3_K_XL unchanged
+        case GGML_TYPE_Q3_K: return id ? 4 : 2;
         case GGML_TYPE_Q4_K: return 4;
         case GGML_TYPE_Q5_K: return 4;
         // Q6_K dense (attention / linear-attention / shared-expert weights in Qwen3.5/3.6 UD quants):
@@ -2216,9 +2218,9 @@ static bool ggml_vk_xe2_mmvq_large_wg(ggml_type t, bool id) {
     if (id) {
         return false;   // MoE experts: a single subgroup with more rows wins
     }
+    // Q3_K dense is faster with one subgroup (2 rows); Q4_K / Q5_K with one subgroup were 1-4% slower
     switch (t) {
         case GGML_TYPE_Q2_K:
-        case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K: return true;
