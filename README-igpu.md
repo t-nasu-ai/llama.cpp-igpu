@@ -24,7 +24,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Qwen3.5/3.6 prefill, Xe2 | that variant loads k/q/g/beta of 8 tokens per shared memory block, so the workgroup waits once per 8 tokens instead of every token; calls with more than 1024 tokens keep 1 token per block (slower with 8). `GGML_VK_GDN_TB=N` sets the block size | measured on Lunar Lake |
 | Token generation, IQ2_S / IQ3_S / IQ4_NL | integer dot mat-vec (MMVQ) shaders, incl. MoE (`mul_mat_vec_id`) | measured on Lunar Lake |
 | Token generation, IQ2_XXS / IQ2_XS / IQ3_XXS | integer dot mat-vec (MMVQ) shaders, incl. MoE; grid from the storage buffer like IQ2_S / IQ3_S | measured on Lunar Lake |
-| Token generation, Xe2 + Windows driver | MMVQ for every type that has it (upstream: Q2_K/Q3_K/Q6_K only), tuned rows per workgroup (Q6_K: 4) | measured on Lunar Lake |
+| Token generation, Xe2 + Windows driver | MMVQ for every type that has it (upstream: Q2_K/Q3_K/Q6_K only), tuned rows per workgroup (Q6_K: 4); dense Q3_K with one subgroup and 2 rows instead of the large workgroup (Gemma-4 31B tg +2.7%) | measured on Lunar Lake |
 | Token generation, IQ2_S / IQ3_S | MMVQ reads the grid tables from a small storage buffer instead of copying them into shared memory in every workgroup (token generation launches many small workgroups); `GGML_VK_MMVQ_IQ_SHMEM=1` selects the shared memory copy, kept bit-packed (IQ2_S 8 KiB -> 2 KiB, IQ3_S 2 KiB -> 1 KiB) | measured on Lunar Lake |
 | Token generation, Qwen3.5/3.6 and other delta-net models | when a ubatch reads its single recurrent state from the cell it writes back to (one sequence), use a view of that cell instead of gathering a copy with `GET_ROWS` (graph change, all backends) | measured on Lunar Lake |
 | Token generation, Xe-LPG iGPU + Windows driver | MMVQ per type: Q2_K, Q3_K, Q4_K, Q5_K, IQ2_XXS, IQ2_S, IQ4_XS, IQ3_S for k < 2048, MXFP4 MoE, dense Q8_0 and dense Q6_K (4 rows) with the large workgroup; fp16 for the rest (upstream: fp16 for every type) | measured on Meteor Lake |
@@ -477,6 +477,54 @@ one run each:
   (1562 tokens), 9 a different one (1626 tokens; other kernels, other rounding). Keep n-max at 7 or below
   (8 not measured, its verify batch of 9 is past the same limit). The MTP head of `qwen35` models is one trained
   head used again for each draft, so n-max is not capped by a head count.
+
+### Dense 27-31B models on Lunar Lake (Gemma-4 31B, Qwen3.8-27B)
+
+Driver 32.0.101.9028, build 20f97df, `-fa 1`, q8_0 K/V, `-ub 1024 -b 1024` (`dense-prof.ps1`, `g31-probe.ps1`,
+`kq-probe.ps1`). Gemma-4-31B-it UD-Q3_K_XL (14.3 GiB): pp1024 151.3 / 85.2 t/s and tg64 4.87 / 3.34 t/s at depth
+0 / 12288.
+
+Where the time goes (`GGML_VK_PERF_LOGGER`, Gemma-4 31B):
+- tg at depth 0: dense mat-vecs are 95% of GPU time (q3_K 44%, q4_K 36%, q5_K 7%). For the same shape
+  (m=21504, k=5376) q3_K and q4_K process about the same weights per second (q3_K 165, q4_K 156 G/s in one run),
+  so these mat-vecs are limited by decoding the weights, not by bandwidth: q3_K reads 56-71 GB/s, q4_K 75-93 GB/s,
+  the q4_K output layer 96 GB/s. The same op is up to 25% faster or slower between runs (GPU clock), so compare
+  settings only within one run.
+- tg at depth 12288: flash attention grows from 7 to 64 ms per token (SWA layers 36 ms: K/V of 2048 cells for a
+  window of 1024; global layers 28 ms), 24% of the token. It reads the q8_0 cache at only 20-25 GB/s.
+- pp1024 at depth 12288 (10.6 s with the logger): quantized mat-muls 5.9 s at about 10 TFLOPS, flash attention
+  4.0 s at 3.0 TFLOPS (global layers, 301 ms per layer) and 3.6 TFLOPS (SWA layers). This is why pp drops from
+  151 to 85 t/s with depth.
+
+KV cache type at depth 12288 (t/s, median of 2 alternating rounds):
+
+| K/V cache | pp1024 | tg64 |
+|---|---|---|
+| q8_0 (Intel decode kernel reads q8_0) | 91.2 | 3.52 |
+| f16 | 76.6 | 3.38 |
+| q8_0, `GGML_VK_XE_FA_NO_Q8_DECODE=1` (generic decode shader) | - | 2.97 |
+
+q8_0 stays the best choice for both.
+
+Dense K-quant mat-vec shapes (tg64 at depth 0, median of 3 alternating rounds; ms per token in the dense mat-vecs of
+each type from one profile per setting; a type the setting does not touch shows the clock of that run):
+
+| Setting | Gemma-4 31B tg64 | q3_K ms | q4_K ms | q5_K ms | Qwen3.8-27B UD-Q3_K_XL tg64 |
+|---|---|---|---|---|---|
+| default (large workgroup, 4 rows) | 5.19 | 78.1 | 69.7 | 13.0 | 6.22 |
+| Q3_K one subgroup, 2 rows (new default) | 5.33 (1.027x) | 71.5 | 69.4 | 13.0 | 6.22 |
+| Q4_K one subgroup, 4 / 2 rows | 5.14 / 5.14 | 78.5 / 78.0 | 72.5 / 70.4 | 13.2 / 13.0 | 6.20 / 6.19 |
+| Q5_K one subgroup, 4 / 2 rows | 5.20 / 5.15 | 77.9 / 78.0 | 69.6 / 70.0 | 13.0 / 13.0 | 6.24 / 6.25 |
+| Q3_K, Q4_K, Q5_K one subgroup, 2 rows | 5.21 | 71.6 | 70.6 | 13.0 | 6.20 |
+
+An earlier run (`g31-probe.ps1`) gave the same order for Q3_K: per token 78.5 ms (default), 72.6 (one subgroup,
+4 rows), 72.0 (one subgroup, 2 rows), fp16 path much slower (tg 4.42 against 5.18). All settings pass
+`test-backend-ops -o MUL_MAT` for q3_K, q4_K and q5_K on the Arc 140V. Not measured: other models with dense
+Q3_K (small share in Qwen3.6 / Qwen3-Coder UD quants) and the multi-column (MTP verify) variants.
+
+Qwen3.8-27B UD-Q3_K_XL is mostly IQ types: iq3_s about 38 ms per token at 69-75 GB/s, iq4_xs about 31 ms at
+87-92 GB/s, the q5_K output layer 102 GB/s; dense K-quants are only 23 of 160 ms. Dense iq3_s has no Xe2 tuning
+yet.
 
 ### Long context prefill on Meteor Lake (flash attention)
 
