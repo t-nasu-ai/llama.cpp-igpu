@@ -2140,9 +2140,11 @@ static uint32_t ggml_vk_xe2_mmvq_rows(ggml_type t, bool id) {
         case GGML_TYPE_IQ2_S: return id ? 4 : 0;
         // 16 rows are from the time the grid was copied into shared memory once per workgroup (still so with GGML_VK_MMVQ_IQ_SHMEM=1).
         // Only seen as down (m=2048, k=512), where 8 and 4 rows are not clearly better (IQ3_XXS 68 / 64 / 68, IQ3_S 62 / 61 / 65)
-        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_XS: return id ? 16 : 0;
+        // Dense: 4 rows instead of 8 (the multi-column variants already use 4). Qwen3.8-27B UD-Q3_K_XL (k=5120/17408),
+        // ms per token at 8 / 4 / 2 / 1 rows: IQ3_S 48.8 / 45.6 / 46.9 / 50.8, IQ3_XXS 12.8 / 12.3 / 12.6 / 14.9, tg64 6.28 -> 6.41
         case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ3_S: return id ? 16 : 0;
+        case GGML_TYPE_IQ3_S: return id ? 16 : 4;
         // IQ4_NL MoE: 4 rows with 8 lanes per row (see mmvq_lanes), Gemma-4 26B-A4B down (m=2816, k=704)
         case GGML_TYPE_IQ4_NL: return id ? 4 : 0;
         default:             return 0;
