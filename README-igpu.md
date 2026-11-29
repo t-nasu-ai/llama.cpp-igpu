@@ -656,6 +656,55 @@ To check a lane split setting, run `MUL_MAT_ID` with the same `GGML_VK_MMVQ_ID_L
 On GPUs with matrix cores (e.g. Lunar Lake / Xe2) upstream uses a different matmul path, so the new MMQ shaders are
 not used there. Set `GGML_VK_DISABLE_COOPMAT=1` to exercise them anyway.
 
+### MTP verification and KLD checks (Lunar Lake)
+
+Question: does MTP lower the output quality, because the verify batches (up to 8 tokens) run other kernels than
+token-by-token generation? Build 0858d37, `llama-perplexity -c 512 --chunks 8 -b 512 -fa on`, KLD against a saved
+base. With up to 8 tokens the dense and the MoE mat-muls stay on the mat-vec path (`mul_mat_vec_max_cols = 8`,
+`MUL_MAT_VEC_ID` up to 8 tokens), so `-ub 8` runs the same kernels as an MTP verify step.
+
+| Check | Mean KLD | same top |
+|---|---|---|
+| Gemma-4-26B-A4B-it UD-IQ4_NL, Vulkan ub4 / ub8 vs ub1, f16 KV | 0.000000 | 100% |
+| same, q8_0 KV, ub8 vs ub1 | 0.000000 | 100% |
+| Qwen3.6-35B-A3B UD-IQ3_S, Vulkan ub8 vs ub1 | 0.000000 | 100% |
+| Qwen3.6, Vulkan ub1 / ub8 / ub512 vs CPU ub512 | 0.0116 / 0.0116 / 0.0109 | 96.1-96.6% |
+| Qwen3.6, CPU ub64 vs CPU ub512 (noise floor) | 0.0099 | 96.3% |
+
+- The verify batches give the same logits as one-token decode, and Vulkan is as close to the CPU as the CPU is to
+  itself with another ubatch.
+- End to end: Gemma-4-26B-A4B-it, 10.5k-token prompt, `--temp 0`, q8_0 KV, MTP draft model vs no speculation: the
+  1589 generated tokens are byte-identical (MTP 30.2 t/s vs 18.5 t/s). This also covers rejecting drafts in the KV
+  cache and the SWA cache. A perceived quality drop with MTP at temperature 1 was sampling noise (20 runs per setting
+  cannot show a small difference).
+- The PPL / KLD check does not run the GDN state rollback; for Qwen3.6 and Bonsai only the byte-identical greedy
+  test covers it (not done yet).
+
+Gemma 4 it models: do not judge KLD or PPL on raw text. On raw text Gemma-4-26B-A4B-it is not a working language
+model, and any rounding change moves its predictions: CPU ub64 vs ub512 (IQ4_NL) gives KLD 0.21, CPU repack on/off
+0.23, Vulkan vs CPU 0.25-0.30, PPL around 60 on a Japanese prompt file (Qwen3.6: 4.2). Checked against the reference
+on Colab (A100, wikitext-2, 512 x 8, upstream llama.cpp CPU with a BF16 GGUF converted from the HF weights, and
+transformers BF16 on the same tokens):
+
+| Run | PPL | KLD |
+|---|---|---|
+| llama.cpp CPU BF16 | 24117 | - |
+| transformers BF16 (sdpa) | 23527 | 0.69 vs llama.cpp |
+| transformers batch 1 vs batch 4 | - | 0.63 |
+| transformers sdpa vs eager | - | 0.66 |
+
+llama.cpp matches the reference, and the reference itself is just as unstable, so this is not a llama.cpp bug. With
+the same text wrapped as a model turn of the chat template it is a normal model again (transformers, batch 1 vs 4):
+
+| Text placed as | PPL | KLD b1 vs b4 | same top |
+|---|---|---|---|
+| raw (`<bos>` + text) | 23687 | 0.629 | 76.4% |
+| model turn (`<bos><\|turn>user\n...<turn\|>\n<\|turn>model\n<\|channel>thought\n<channel\|>` + text) | 22.2 | 0.0092 | 97.0% |
+| user turn (`<bos><\|turn>user\n` + text) | 270399 | 0.353 | 84.3% |
+
+`llama-perplexity` only puts BOS in front of each chunk and does not parse special tokens, so it cannot measure a
+Gemma 4 it model this way; use Qwen or Bonsai for KLD checks, or a greedy output comparison for Gemma.
+
 ## Roadmap
 
 - Qwen3.5/3.6: the new recurrent state is still written to the op output and then copied into the cache (`CPY`),
