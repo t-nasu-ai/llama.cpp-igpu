@@ -59,6 +59,8 @@ layout (constant_id = 8) const uint TN = 16;
 layout (constant_id = 9) const uint shmem_size = 49152;
 layout (constant_id = 10) const uint BiasBins = 0;
 
+#define MASK_SKIP_BIT (1 << 17)
+
 const uint TK = 16;
 const uint sg_count = WorkGroupSize / SubGroupSize;
 const uint p_per_loop = pmat_count * TM;
@@ -90,6 +92,11 @@ shared shf16_alias {
 shared shf16v4_alias {
     f16vec4 F16V4sh[ksh_size / 4];
 } F16V4Poolsh;
+
+// aliases the pools above (shared memory blocks overlap); only used before the K loads
+shared sh_skip {
+    uint skip_sh;
+} SkipPoolsh;
 
 void main() {
     const uint lane = gl_SubgroupInvocationID;
@@ -139,6 +146,47 @@ void main() {
                 Maskf[idx] = (mask_offset < p.nek1) ? 0.0f : NEG_FLT_MAX_OVER_2;
             }
         }
+    }
+
+    // A chunk whose mask is -inf for every query row (e.g. SWA cells outside the window) is not loaded:
+    // write P = 0 and max = NEG_FLT_MAX_OVER_2, the same values the full path produces for it.
+    if ((p.flag & MASK_SKIP_BIT) != 0 && single_head_mask) {
+        if (wg_lane == 0) {
+            SkipPoolsh.skip_sh = 1u;
+        }
+        barrier();
+        if (sg < Br && out_row_idx < p.neq1) {
+            bool masked = true;
+            [[unroll]] for (uint idx = 0; idx < p_reduce / SubGroupSize; ++idx) {
+                const uint mask_offset = idx * SubGroupSize + mask_base;
+                masked = masked && (mask_offset >= p.nek1 || (isinf(Maskf[idx]) && Maskf[idx] < 0.0f));
+            }
+            if (subgroupMin(masked ? 1u : 0u) == 0u && lane == 0) {
+                SkipPoolsh.skip_sh = 0u;
+            }
+        }
+        barrier();
+        if (SkipPoolsh.skip_sh != 0u) {
+            [[unroll]] for (uint out_r = 0; out_r < Br; ++out_r) {
+                if (out_r + out_idx * Br < p.neq1) {
+                    [[unroll]] for (uint r = 0; r < warp_o_row; ++r) {
+                        if (sg * warp_o_row + r < gqa_ratio) {
+                            [[unroll]] for (uint idx = 0; idx < p_reduce / SubGroupSize; ++idx) {
+                                data_p[o_offset + r * p_dim + idx * SubGroupSize] = float16_t(0.0f);
+                            }
+                            if (lane == 0) {
+                                data_max[max_offset + r * max_dim] = NEG_FLT_MAX_OVER_2;
+                            }
+                        }
+                    }
+                    o_offset = o_offset + p.neq2 * p_dim;
+                    max_offset = max_offset + p.neq2 * max_dim;
+                }
+            }
+            return;
+        }
+        // every invocation has read the flag before the K loads reuse its memory
+        barrier();
     }
 
     coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> PMat[pmat_row][pmat_col];
