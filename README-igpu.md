@@ -16,6 +16,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Prefill, MoE (`mul_mat_id` integer dot MMQ) | a tile covers up to BN rows of one expert; columns past the rows the expert has are no longer loaded or multiplied. With 128-256 experts most of a 64-column tile is empty at pp512 | measured on Meteor Lake |
 | Prefill with a quantized KV cache (e.g. `-ctk q8_0 -ctv q8_0`), Xe2 | upstream converts the cache to f16 before flash attention, but then still checked the original type for the Intel flash attention kernels (`xe_fa`) and fell back to the generic scalar shader, 10x slower. The converted cache now uses the Intel kernels. `GGML_VK_XE_FA_NO_DEQUANT=1` restores the old behavior | measured on Lunar Lake |
 | Token generation with a q8_0 KV cache, Xe2 | the Intel flash attention decode kernels read q8_0 K/V directly (dequantized on load) instead of falling back to the generic shader. `GGML_VK_XE_FA_NO_Q8_DECODE=1` restores the old behavior | measured on Lunar Lake |
+| Token generation with flash attention and an SWA mask, Xe2 | the Intel flash attention decode kernels skip KV chunks whose mask is -inf for every query row (SWA cells outside the window): phase 1 does not load K and writes P = 0, phase 2 does not load V or multiply for a block of such chunks (Gemma-4 31B tg64 at depth 12288 +9%). `GGML_VK_XE_FA_NO_MASK_SKIP=1` turns it off | measured on Lunar Lake |
 | Prefill with flash attention, Xe-LPG iGPU | the generic flash attention shader uses other tiles per head size and shader: head size 256, integer dot version (quantized K, e.g. `-ctk q8_0`): 16 query rows and 256 threads instead of 8 and 128; head size 256, f16: 4 rows and d split 4; head size 512 (Gemma-4 global layers): 256 threads, and 4 rows for f16. `GGML_VK_XE1_FA_DEFAULT_TILE=1` restores the old shapes | measured on Meteor Lake |
 | Token generation with flash attention, Xe-LPG iGPU | the generic flash attention shader uses 256 threads per workgroup instead of 128 when it runs one token (also with GQA rows); head size 512 uses 512 threads and half the KV splits, and with 8 GQA rows row split 8 instead of 4 (row split 4 spilled registers). `GGML_VK_XE1_FA_DECODE_WG128=1` restores 128, `GGML_VK_XE1_FA_DECODE_RS4=1` row split 4 | measured on Meteor Lake |
 | Token generation with flash attention and a quantized K cache, Xe-LPG iGPU | head size 64 (gpt-oss: 8 query heads per KV head, tile of 4 rows) ran without GQA; a workgroup now takes 4 query heads of one KV head (GQA fold). f16 keeps GQA off (slower). `GGML_VK_XE1_FA_NO_GQA_FOLD=1` turns it off | measured on Meteor Lake |
@@ -539,6 +540,26 @@ token incl. the mat-vecs fused with ADD; iq4_xs is not touched and shows the clo
 
 All pass `test-backend-ops -o MUL_MAT` for iq3_s / iq3_xxs on the Arc 140V. The multi-column variants already used
 4 rows, so MTP verify batches do not change. MoE IQ3 keeps 16 rows.
+
+Flash attention decode with the SWA mask (`fa-probe.ps1`, `fa-probe2.ps1`, build 776b074 + patch). The SWA layers
+keep 2048 cells for a window of 1024, so about half of the chunks are -inf for every query row. The Intel decode
+kernels now skip them: phase 1 (QK per 32-cell chunk) writes P = 0 and the chunk max -FLT_MAX/2 without loading K,
+phase 2 (PV per block of 256 cells) skips the V load and the multiply when every chunk max of the block is that
+value. Gemma-4 31B at depth 12288, q8_0 K/V, flash attention us per call (median over the token graphs with
+`GGML_VK_PERF_LOGGER`) and tg64 (median of 2 alternating rounds):
+
+| Setting | SWA (head 256) us | global (head 512) us | FA ms per token | tg64 |
+|---|---|---|---|---|
+| no skip (`GGML_VK_XE_FA_NO_MASK_SKIP=1`) | 651 | 2373 | 56.3 | 4.45 (4.44-4.46) |
+| skip in phase 1 and 2 (new default) | 301 | 2267 | 37.7 | 4.86 (4.84-4.87) |
+
+Phase 2 was the larger part (SWA 519 of 626 us, global 1746 of 2515 us in the first probe), so skipping only in
+phase 1 gave about 5% on the SWA layers. Greedy text (96 tokens after a 47 KB prompt) is byte-identical with and
+without the skip for q8_0 and f16 K/V. `test-backend-ops -o FLASH_ATTN_EXT` on the Arc 140V passes for head size
+256 / 512 (339/339) and the new SWA mask cases (33/33, `swa_mask` in the name); a deliberate error in the skip of
+phase 1 or phase 2 makes all 33 fail. Lavapipe does not run the Intel kernels. A smaller phase 2 shape (blocks of
+128 cells and 32 output columns per workgroup, now 256 and 16) gave 28.8 ms per token and tg64 5.08 in the same
+run; not the default yet, other depths and models are not measured.
 
 ### Long context prefill on Meteor Lake (flash attention)
 
