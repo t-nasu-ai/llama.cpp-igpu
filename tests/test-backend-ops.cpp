@@ -10565,6 +10565,39 @@ struct test_flash_attn_ext_mask_bcast : public test_flash_attn_ext {
     }
 };
 
+// SWA-like mask: each query row sees one contiguous ring segment of the cells, the rest is -inf
+// for all rows, so whole chunks of the cache are masked (decode kernels may skip them)
+struct test_flash_attn_ext_swa_mask : public test_flash_attn_ext {
+    using test_flash_attn_ext::test_flash_attn_ext;
+
+    std::string vars() override {
+        return test_flash_attn_ext::vars() + ",swa_mask";
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        test_flash_attn_ext::initialize_tensors(ctx);
+        ggml_tensor * t = ggml_get_tensor(ctx, "m");
+        std::mt19937 gen(0x5A5A);
+        std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+        std::vector<ggml_fp16_t> data(ggml_nelements(t));
+        const int64_t n_cells = t->ne[0];
+        const int64_t visible = n_cells/2 + 17;
+        for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+            for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+                for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                    const int64_t start = (301 + 13*i1 + 97*i3) % n_cells;
+                    for (int64_t i0 = 0; i0 < n_cells; ++i0) {
+                        const int64_t i = ((i3*t->ne[2] + i2)*t->ne[1] + i1)*n_cells + i0;
+                        const bool seen = (i0 - start + n_cells) % n_cells < visible;
+                        data[i] = ggml_fp32_to_fp16(seen ? dis(gen) : -INFINITY);
+                    }
+                }
+            }
+        }
+        ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(ggml_fp16_t));
+    }
+};
+
 // GGML_OP_FLASH_ATTN_EXT with kv_rows: each q slice attends to its own list of K/V cache rows
 struct test_flash_attn_ext_kv_rows : public test_case {
     const int64_t hs;
@@ -15270,6 +15303,21 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_kv_rows(128, 4, 4, 5000, 512, 2, n_slices, type_KV));
         }
     }
+
+    // SWA-like masks with whole -inf chunks (Gemma-4: SWA head 256 / GQA 2, global head 512 / GQA 8)
+    for (int hs : { 256, 512 }) {
+        for (int nr2 : { 2, 8 }) {
+            for (int64_t kv : { 2048, 2000 }) {
+                for (int nb : { 1, 4 }) {
+                    for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
+                        test_cases.emplace_back(new test_flash_attn_ext_swa_mask(
+                                    hs, hs, 2, {nr2, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+                    }
+                }
+            }
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_swa_mask(256, 256, 2, {2, 1}, 2048, 1, true, true, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0));
 
     // flash attention with an indexed bias (Inkling 2 relative-position bias)
     for (bool kv_rows : {false, true}) {

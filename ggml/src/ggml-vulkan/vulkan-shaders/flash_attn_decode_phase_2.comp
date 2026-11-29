@@ -65,6 +65,7 @@ layout (constant_id = 10) const uint Flags = 0;
 
 #define UNALIGNED_SEQ_LEN_BIT (1 << 0)
 #define SINK_ENABLE_BIT (1 << 16)
+#define MASK_SKIP_BIT (1 << 17)
 
 const uint TK = 16;
 const uint o_row = gqa_ratio * Wr;
@@ -139,6 +140,19 @@ shared shf16v4_alias {
     f16vec4 F16V4sh[SLM_POOL_SIZE_VQ_V4 > SLM_POOL_SIZE_F16V4_BASE ? SLM_POOL_SIZE_VQ_V4 : SLM_POOL_SIZE_F16V4_BASE];
 } F16V4Poolsh;
 #endif
+
+// True if every chunk max of the block in max slot 'slot' is the value phase 1 writes for a fully masked chunk:
+// then P of the block is 0 for all rows and its V tile adds nothing. Same result in every subgroup.
+bool block_masked(const uint slot, const uint lane, const float neg) {
+    uint all_m = 1u;
+    [[unroll]] for (uint i = 0; i < (size_max + SubGroupSize - 1) / SubGroupSize; ++i) {
+        const uint j = i * SubGroupSize + lane;
+        if (j < size_max && F32Poolsh.F32sh[maxsh_offset + slot * SLM_POOL_SIZE_MAX + j] != neg) {
+            all_m = 0u;
+        }
+    }
+    return subgroupMin(all_m) == 1u;
+}
 
 #if defined(DATA_KV_Q8_0)
 // Load (and dequantize) this subgroup's TK x Bc V tile starting at element offset v_off.
@@ -327,10 +341,14 @@ void main() {
     }
 
     const uint loop_count = seq_boundary_check ? ((p.nek1 + p_per_loop - 1) / p_per_loop - 1) : (p.nek1 / p_per_loop);
+    const bool mask_skip = (p.flag & MASK_SKIP_BIT) != 0;
 
+    // Decided while the max slot of the block is still valid: in the loop, the max slot of the
+    // current block is overwritten by faster subgroups once they pass the barrier.
+    bool blk_masked = mask_skip && block_masked(0, lane, NEG_FLT_MAX_OVER_2);
 #if defined(DATA_KV_Q8_0)
     f16vec4 vq_regs[vq_loads];
-    if (loop_count > 0) {
+    if (loop_count > 0 && !blk_masked) {
         load_vq_tile(v_offset, v_dim, lane, vq_regs);
     }
 #endif
@@ -366,9 +384,13 @@ void main() {
         barrier();
 
         {
+            // P of a fully masked block is 0: skip its V tile and the multiply
+            const bool cur_masked = blk_masked;
+            blk_masked = mask_skip && loop + 1 < loop_count && block_masked(sh_pingpong_store, lane, NEG_FLT_MAX_OVER_2);
             const uint coord_p = psh_base + sh_pingpong_load * psh_size + sg * TK;
             coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> VMat[omat_col];
 #ifdef KV_ROWS
+            if (!cur_masked) {
             uint v_row_offset[v_stage_count];
             bool v_row_valid[v_stage_count];
             [[unroll]] for (uint idx = 0; idx < v_stage_count; ++idx) {
@@ -386,28 +408,35 @@ void main() {
                 coopMatLoad(VMat[c], F16V4Poolsh.F16V4sh, vv4sh_rows, TM / 4, gl_CooperativeMatrixLayoutColumnMajor);
                 subgroupBarrier();
             }
+            }
 #else
 #if defined(DATA_KV_Q8_0)
-            store_vq_tile(sg, lane, vq_regs);
-            subgroupBarrier();
-            [[unroll]] for (uint c = 0; c < omat_col; ++c) {
-                coopMatLoad(VMat[c], F16V4Poolsh.F16V4sh, vqsh_base_v4 + sg * vq_sg_v4 + c * vq_tile_v4, TM / 4, gl_CooperativeMatrixLayoutColumnMajor);
+            if (!cur_masked) {
+                store_vq_tile(sg, lane, vq_regs);
+                subgroupBarrier();
+                [[unroll]] for (uint c = 0; c < omat_col; ++c) {
+                    coopMatLoad(VMat[c], F16V4Poolsh.F16V4sh, vqsh_base_v4 + sg * vq_sg_v4 + c * vq_tile_v4, TM / 4, gl_CooperativeMatrixLayoutColumnMajor);
+                }
             }
-            if (loop + 1 < loop_count) {
+            if (loop + 1 < loop_count && !blk_masked) {
                 load_vq_tile(v_offset + p_per_loop * v_dim, v_dim, lane, vq_regs);
             }
 #else
-            [[unroll]] for (uint c = 0; c < omat_col; ++c) {
-                coopMatLoad(VMat[c], data_v, v_offset + TM * c, v_dim, gl_CooperativeMatrixLayoutColumnMajor);
+            if (!cur_masked) {
+                [[unroll]] for (uint c = 0; c < omat_col; ++c) {
+                    coopMatLoad(VMat[c], data_v, v_offset + TM * c, v_dim, gl_CooperativeMatrixLayoutColumnMajor);
+                }
             }
 #endif
 #endif
-            [[unroll]] for (uint r = 0; r < omat_row; ++r) {
-                coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> PMat;
-                coopMatLoad(PMat, F16Poolsh.F16sh, coord_p + r * TN * p_per_loop, p_per_loop, gl_CooperativeMatrixLayoutColumnMajor);
+            if (!cur_masked) {
+                [[unroll]] for (uint r = 0; r < omat_row; ++r) {
+                    coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> PMat;
+                    coopMatLoad(PMat, F16Poolsh.F16sh, coord_p + r * TN * p_per_loop, p_per_loop, gl_CooperativeMatrixLayoutColumnMajor);
 
-                [[unroll]] for (uint c = 0; c < omat_col; ++c) {
-                    OMat[r][c] = coopMatMulAdd(VMat[c], PMat, OMat[r][c]);
+                    [[unroll]] for (uint c = 0; c < omat_col; ++c) {
+                        OMat[r][c] = coopMatMulAdd(VMat[c], PMat, OMat[r][c]);
+                    }
                 }
             }
         }

@@ -10658,6 +10658,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                              q_stride, head_stride_q, row_stride_k, head_stride_k, row_stride_v, head_stride_v,
                                              batch_stride_q, batch_stride_k, batch_stride_v, batch_stride_o,
                                              (sinks != nullptr) ? (1u << 16) : 0u, scale };
+        // Decode phase 1 skips K chunks whose mask is -inf for all query rows, phase 2 the V blocks of such chunks.
+        // GGML_VK_XE_FA_NO_MASK_SKIP=1 turns both off.
+        static const bool xe_fa_no_mask_skip = getenv("GGML_VK_XE_FA_NO_MASK_SKIP") != nullptr;
+        if (!xe_fa_no_mask_skip) {
+            pc_xe_fa.flag |= 1u << 17;
+        }
 
         if (xe_fa_use_2phases) {
             auto to_fp16_vk_0 = ggml_vk_get_cpy_pipeline(ctx, q, nullptr, GGML_TYPE_F16);
