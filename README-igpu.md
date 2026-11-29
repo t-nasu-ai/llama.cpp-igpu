@@ -677,8 +677,22 @@ base. With up to 8 tokens the dense and the MoE mat-muls stay on the mat-vec pat
   1589 generated tokens are byte-identical (MTP 30.2 t/s vs 18.5 t/s). This also covers rejecting drafts in the KV
   cache and the SWA cache. A perceived quality drop with MTP at temperature 1 was sampling noise (20 runs per setting
   cannot show a small difference).
-- The PPL / KLD check does not run the GDN state rollback; for Qwen3.6 and Bonsai only the byte-identical greedy
-  test covers it (not done yet).
+- GDN state rollback (Qwen3.5/3.6 arch), same greedy test, 10.3k-token prompt, MTP vs no speculation:
+
+  | Model, build | rejected drafts | result |
+  |---|---|---|
+  | Ternary-Bonsai-2.5-27B Q2_0 (`-mtp` file), this fork, f16 KV | 249 | 1583 tokens byte-identical |
+  | Qwen3.6-35B-A3B-MTP UD-IQ3_S, this fork, q8_0 KV, `--repeat-penalty 1.05` | 181 | differ from char 2586 of ~4.4k |
+  | same, `--repeat-penalty 1` | 178 | differ from char 2579 |
+  | same, upstream b230-918fe46 | 160 | differ from char 2579 |
+
+  Qwen3.6 always splits at the same spot, the next `import` line in a Vue file, where several continuations are
+  almost tied: the four runs give four different lines there (`import Style`, `import Style$1`,
+  `import type MapBrowserEvent`, `import { Style as OlStyle }`), and upstream vs this fork without speculation also
+  splits there. More than 100 drafts were rejected before it, so the rollback itself works; with speculation the
+  GDN op replays the kept tokens of the last ubatch (`rs_replay`), which rounds differently from one token per call.
+  Upstream does the same, so this is not a bug of the fork. On Intel the replay pipelines use the generic GDN shader,
+  not the `skq` variant of this fork.
 
 Gemma 4 it models: do not judge KLD or PPL on raw text. On raw text Gemma-4-26B-A4B-it is not a working language
 model, and any rounding change moves its predictions: CPU ub64 vs ub512 (IQ4_NL) gives KLD 0.21, CPU repack on/off
