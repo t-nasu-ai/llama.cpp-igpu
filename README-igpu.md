@@ -24,7 +24,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Qwen3.5/3.6 prefill, Xe2 | that variant loads k/q/g/beta of 8 tokens per shared memory block, so the workgroup waits once per 8 tokens instead of every token; calls with more than 1024 tokens keep 1 token per block (slower with 8). `GGML_VK_GDN_TB=N` sets the block size | measured on Lunar Lake |
 | Token generation, IQ2_S / IQ3_S / IQ4_NL | integer dot mat-vec (MMVQ) shaders, incl. MoE (`mul_mat_vec_id`) | measured on Lunar Lake |
 | Token generation, IQ2_XXS / IQ2_XS / IQ3_XXS | integer dot mat-vec (MMVQ) shaders, incl. MoE; grid from the storage buffer like IQ2_S / IQ3_S | measured on Lunar Lake |
-| Token generation, Xe2 + Windows driver | MMVQ for every type that has it (upstream: Q2_K/Q3_K/Q6_K only), tuned rows per workgroup (Q6_K: 4); dense Q3_K with one subgroup and 2 rows instead of the large workgroup (Gemma-4 31B tg +2.7%) | measured on Lunar Lake |
+| Token generation, Xe2 + Windows driver | MMVQ for every type that has it (upstream: Q2_K/Q3_K/Q6_K only), tuned rows per workgroup (Q6_K: 4); dense Q3_K with one subgroup and 2 rows instead of the large workgroup (Gemma-4 31B tg +2.7%), dense IQ3_S / IQ3_XXS 4 rows instead of 8 (Qwen3.8-27B tg +2.1%) | measured on Lunar Lake |
 | Token generation, IQ2_S / IQ3_S | MMVQ reads the grid tables from a small storage buffer instead of copying them into shared memory in every workgroup (token generation launches many small workgroups); `GGML_VK_MMVQ_IQ_SHMEM=1` selects the shared memory copy, kept bit-packed (IQ2_S 8 KiB -> 2 KiB, IQ3_S 2 KiB -> 1 KiB) | measured on Lunar Lake |
 | Token generation, Qwen3.5/3.6 and other delta-net models | when a ubatch reads its single recurrent state from the cell it writes back to (one sequence), use a view of that cell instead of gathering a copy with `GET_ROWS` (graph change, all backends) | measured on Lunar Lake |
 | Token generation, Xe-LPG iGPU + Windows driver | MMVQ per type: Q2_K, Q3_K, Q4_K, Q5_K, IQ2_XXS, IQ2_S, IQ4_XS, IQ3_S for k < 2048, MXFP4 MoE, dense Q8_0 and dense Q6_K (4 rows) with the large workgroup; fp16 for the rest (upstream: fp16 for every type) | measured on Meteor Lake |
@@ -523,8 +523,22 @@ An earlier run (`g31-probe.ps1`) gave the same order for Q3_K: per token 78.5 ms
 Q3_K (small share in Qwen3.6 / Qwen3-Coder UD quants) and the multi-column (MTP verify) variants.
 
 Qwen3.8-27B UD-Q3_K_XL is mostly IQ types: iq3_s about 38 ms per token at 69-75 GB/s, iq4_xs about 31 ms at
-87-92 GB/s, the q5_K output layer 102 GB/s; dense K-quants are only 23 of 160 ms. Dense iq3_s has no Xe2 tuning
-yet.
+87-92 GB/s, the q5_K output layer 102 GB/s; dense K-quants are only 23 of 160 ms. Dense IQ3_S / IQ3_XXS rows per
+workgroup (`iq-probe.ps1`, build 198a7e7, same setting for both types, tg64 median of 3 alternating rounds, ms per
+token incl. the mat-vecs fused with ADD; iq4_xs is not touched and shows the clock of each run):
+
+| Setting | tg64 | iq3_s ms | iq3_xxs ms | iq4_xs ms |
+|---|---|---|---|---|
+| default (8 rows, one subgroup) | 6.28 (6.17-6.29) | 48.8 | 12.8 | 58.1 |
+| 1 row | 6.10 | 50.8 | 14.9 | 57.9 |
+| 2 rows | 6.34 | 46.9 | 12.6 | 57.6 |
+| 4 rows (new default) | 6.41 (6.34-6.42) | 45.6 | 12.3 | 57.8 |
+| 8 rows | 6.28 | 48.5 | 12.7 | 57.5 |
+| large workgroup, 2 / 4 rows | 5.71 / 5.95 | 60.0 / 54.5 | 16.3 / 14.6 | 57.5 / 57.3 |
+| grid in shared memory (`GGML_VK_MMVQ_IQ_SHMEM=1`) | 5.86 | 58.6 | 11.6 | 57.6 |
+
+All pass `test-backend-ops -o MUL_MAT` for iq3_s / iq3_xxs on the Arc 140V. The multi-column variants already used
+4 rows, so MTP verify batches do not change. MoE IQ3 keeps 16 rows.
 
 ### Long context prefill on Meteor Lake (flash attention)
 
