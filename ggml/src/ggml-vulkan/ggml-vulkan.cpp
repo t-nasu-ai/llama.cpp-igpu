@@ -1770,6 +1770,14 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         uint32_t aligned_pv_ratio = upper_power_of_2(pv_ratio);
         uint32_t split_p_per_iter_ph2 = (pv_ratio <= 32) ? 256 : 128;
         uint32_t out_col_per_wg_ph2 = intel_gpu ? (pv_ratio > 16 ? 8 : 16) : 16;
+        // Xe2, head size >= 256: blocks of 128 cells (8 subgroups) and 32 output columns per workgroup.
+        // tg64 at depth 12288: Gemma-4 31B +3-6%, Qwen3.8-27B +2%. Depth 0 unchanged.
+        // GGML_VK_XE2_FA_PH2_OLD_SHAPE=1 keeps 256 cells and 16 columns.
+        static const bool xe2_ph2_old_shape = getenv("GGML_VK_XE2_FA_PH2_OLD_SHAPE") != nullptr;
+        if (device->architecture == INTEL_XE2 && !xe2_ph2_old_shape && pv_ratio <= 16 && hsv >= 256 && hsv % 32 == 0) {
+            split_p_per_iter_ph2 = 128;
+            out_col_per_wg_ph2 = 32;
+        }
         uint32_t split_p_per_warp = 16;
         uint32_t group_sz_ph2 = (split_p_per_iter_ph2 / split_p_per_warp) * sg_sz;
         sg_per_gw = group_sz_ph2 / sg_sz;
