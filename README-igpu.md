@@ -17,6 +17,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Prefill with a quantized KV cache (e.g. `-ctk q8_0 -ctv q8_0`), Xe2 | upstream converts the cache to f16 before flash attention, but then still checked the original type for the Intel flash attention kernels (`xe_fa`) and fell back to the generic scalar shader, 10x slower. The converted cache now uses the Intel kernels. `GGML_VK_XE_FA_NO_DEQUANT=1` restores the old behavior | measured on Lunar Lake |
 | Token generation with a q8_0 KV cache, Xe2 | the Intel flash attention decode kernels read q8_0 K/V directly (dequantized on load) instead of falling back to the generic shader. `GGML_VK_XE_FA_NO_Q8_DECODE=1` restores the old behavior | measured on Lunar Lake |
 | Token generation with flash attention and an SWA mask, Xe2 | the Intel flash attention decode kernels skip KV chunks whose mask is -inf for every query row (SWA cells outside the window): phase 1 does not load K and writes P = 0, phase 2 does not load V or multiply for a block of such chunks (Gemma-4 31B tg64 at depth 12288 +9%). `GGML_VK_XE_FA_NO_MASK_SKIP=1` turns it off | measured on Lunar Lake |
+| Token generation with flash attention, Xe2, head size >= 256 | phase 2 of the Intel flash attention decode kernels (PV) uses blocks of 128 cells and 32 output columns per workgroup instead of 256 and 16 when pv_ratio <= 16 and the head size is a multiple of 32 (Gemma-4 31B tg64 at depth 12288 +4%, Qwen3.8-27B +2%, depth 0 unchanged). `GGML_VK_XE2_FA_PH2_OLD_SHAPE=1` restores the old shape | measured on Lunar Lake |
 | Prefill with flash attention, Xe-LPG iGPU | the generic flash attention shader uses other tiles per head size and shader: head size 256, integer dot version (quantized K, e.g. `-ctk q8_0`): 16 query rows and 256 threads instead of 8 and 128; head size 256, f16: 4 rows and d split 4; head size 512 (Gemma-4 global layers): 256 threads, and 4 rows for f16. `GGML_VK_XE1_FA_DEFAULT_TILE=1` restores the old shapes | measured on Meteor Lake |
 | Token generation with flash attention, Xe-LPG iGPU | the generic flash attention shader uses 256 threads per workgroup instead of 128 when it runs one token (also with GQA rows); head size 512 uses 512 threads and half the KV splits, and with 8 GQA rows row split 8 instead of 4 (row split 4 spilled registers). `GGML_VK_XE1_FA_DECODE_WG128=1` restores 128, `GGML_VK_XE1_FA_DECODE_RS4=1` row split 4 | measured on Meteor Lake |
 | Token generation with flash attention and a quantized K cache, Xe-LPG iGPU | head size 64 (gpt-oss: 8 query heads per KV head, tile of 4 rows) ran without GQA; a workgroup now takes 4 query heads of one KV head (GQA fold). f16 keeps GQA off (slower). `GGML_VK_XE1_FA_NO_GQA_FOLD=1` turns it off | measured on Meteor Lake |
@@ -557,9 +558,36 @@ Phase 2 was the larger part (SWA 519 of 626 us, global 1746 of 2515 us in the fi
 phase 1 gave about 5% on the SWA layers. Greedy text (96 tokens after a 47 KB prompt) is byte-identical with and
 without the skip for q8_0 and f16 K/V. `test-backend-ops -o FLASH_ATTN_EXT` on the Arc 140V passes for head size
 256 / 512 (339/339) and the new SWA mask cases (33/33, `swa_mask` in the name); a deliberate error in the skip of
-phase 1 or phase 2 makes all 33 fail. Lavapipe does not run the Intel kernels. A smaller phase 2 shape (blocks of
-128 cells and 32 output columns per workgroup, now 256 and 16) gave 28.8 ms per token and tg64 5.08 in the same
-run; not the default yet, other depths and models are not measured.
+phase 1 or phase 2 makes all 33 fail. Lavapipe does not run the Intel kernels.
+
+Phase 2 shape on Xe2 (`fa-shape.ps1`, `fa-ph2-check.ps1`): for head size >= 256 phase 2 now uses blocks of 128
+cells (8 subgroups) and 32 output columns per workgroup instead of 256 and 16. Only both changes together gave a
+stable gain; 128 cells alone or 32 columns alone did not. Gemma-4 31B at depth 12288, q8_0 K/V, flash attention
+us per call (`fa-probe2.ps1`):
+
+| Phase 2 shape | SWA (head 256) us | global (head 512) us | FA ms per token |
+|---|---|---|---|
+| 256 cells, 16 columns (old, `GGML_VK_XE2_FA_PH2_OLD_SHAPE=1`) | 301 | 2267 | 37.7 |
+| 128 cells, 32 columns (new default) | 254 | 1610 | 28.8 |
+
+tg64, q8_0 K/V, ub/b 1024, build e27f959 + patch, new and old shape in alternating runs (Gemma at depth 12288: 9
+rounds in two sessions, the rest 3 rounds), median (min-max):
+
+| Model | Depth | old shape | new shape |
+|---|---|---|---|
+| Gemma-4 31B UD-Q3_K_XL | 0 | 5.75 (5.68-5.76) | 5.78 (5.64-5.81) |
+| Gemma-4 31B UD-Q3_K_XL | 12288 | 4.80 (4.68-4.83) | 4.98 (4.94-5.01) |
+| Qwen3.8-27B UD-Q3_K_XL | 0 | 6.48 (6.46-6.49) | 6.48 (6.45-6.49) |
+| Qwen3.8-27B UD-Q3_K_XL | 12288 | 5.92 (5.91-5.94) | 6.06 (6.03-6.06) |
+
+In the rounds without a drop, Gemma at depth 12288 gained 2.7-6.4%; the 8.9 ms saved in flash attention predict
+about 4.5%. Four of the 18 Gemma depth 12288 runs (two per shape) dropped to 4.38-4.43 t/s, and one Qwen depth 0 run to 5.60; these
+are left out of the table above. Since both shapes dropped to the same level, the cause is outside the shape
+(GPU clock or power state). An earlier run with 2 rounds showed +8-9% for Gemma, but the old shape was slower in
+that run (4.47-4.57) than in any later run. Depth 4096 was within noise. `test-backend-ops -o FLASH_ATTN_EXT`
+passes on the Arc 140V with the new and the old shape: head size 256 / 512 339/339, `swa_mask` 33/33 (also
+with `GGML_VK_XE_FA_NO_MASK_SKIP=1`). The skip of masked blocks in phase 2 works per block of 128 cells with the
+new shape; with blocks of 128 cells and a deliberate error in that skip, all 33 `swa_mask` cases fail.
 
 ### Long context prefill on Meteor Lake (flash attention)
 
@@ -690,6 +718,7 @@ All mat-vecs together, per token, from the profile run (before the "new" rows ab
 - `GGML_VK_XE1_FA_DEFAULT_TILE=1`: Xe-LPG, the generic flash attention shader keeps the default prefill tiles (head size 256 and 512, old behavior)
 - `GGML_VK_XE1_FA_DECODE_RS4=1`: Xe-LPG, token generation with head size 512 keeps row split 4 (old behavior)
 - `GGML_VK_XE1_FA_NO_GQA_FOLD=1`: Xe-LPG, a quantized K cache with more GQA heads than tile rows runs without GQA (old behavior)
+- `GGML_VK_XE2_FA_PH2_OLD_SHAPE=1`: Xe2, the flash attention decode phase 2 keeps blocks of 256 cells and 16 output columns for head size >= 256 (old behavior)
 - `GGML_VK_XE_FA_NO_DEQUANT=1`: a quantized KV cache converted to f16 for prefill does not use the Intel flash attention kernels (old behavior)
 - `GGML_VK_GDN_TB=N`: Gated DeltaNet (Intel variant) tokens per shared memory block for calls of up to 1024 tokens (Xe2 default 8, others 1)
 - `GGML_VK_MMVQ_IQ_SHMEM=1`: IQ2/IQ3 MMVQ copy the (bit-packed) grid table into shared memory per workgroup instead of reading it from a storage buffer
@@ -830,6 +859,8 @@ Gemma 4 it model this way; use Qwen or Bonsai for KLD checks, or a greedy output
   see "Lunar Lake: upstream vs this fork"). Either upstream fixes it, or MUL_MAT_ID takes the per-expert scale here.
 - Meteor Lake: IQ2_XS / IQ3_XXS MMVQ not measured (off by default there, `GGML_VK_FORCE_MMVQ=1`). IQ2_XXS is on:
   Qwen3.6-35B-A3B UD-IQ2_XXS tg128 18.55 (fp16 for IQ2_XXS) vs 19.70 t/s (MMVQ forced), 4 alternating rounds, f32e39e.
+- Lunar Lake: the phase 2 shape of the flash attention decode (head size >= 256) is not measured on MoE models
+  (Gemma-4 26B-A4B, Qwen3.6-35B-A3B); they use it too. `GGML_VK_XE2_FA_PH2_OLD_SHAPE=1` compares.
 - Meteor Lake: Q2_0 MMVQ not measured (fp16 path by default; `q2_0-probe.ps1` compares it with `GGML_VK_FORCE_MMVQ=1`).
 
 ### Not planned
