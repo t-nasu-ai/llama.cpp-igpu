@@ -923,8 +923,10 @@ Gemma 4 it model this way; use Qwen or Bonsai for KLD checks, or a greedy output
 - Token generation: the small ops cost 2.5-4 us each (see "Token generation: host time and small ops"). Fusing the
   Gated DeltaNet gate ops (SCALE, SIGMOID, SOFTPLUS_MUL; about 150 calls per token in Qwen3.6) would save about
   0.5 ms per token (1-2%). Not started.
-- Before the next rebase: upstream 4c73444 (#28898) runs Gemma-4's MoE down experts on the CPU (weight scale,
-  see "Lunar Lake: upstream vs this fork"). Either upstream fixes it, or MUL_MAT_ID takes the per-expert scale here.
+- After the rebase onto upstream 441d045 (2026-12-01): upstream #29791 applies the weight scales on Vulkan, so
+  Gemma-4's MoE down experts run on the GPU again (the issue under "Lunar Lake: upstream vs this fork"). The fork's
+  MMVQ lane split (default for IQ3_S / IQ4_NL MoE on Xe2, e.g. Gemma-4 26B-A4B down) now applies the scale as well.
+  Upstream vs this fork after this rebase is not measured yet.
 - Meteor Lake: IQ2_XS / IQ3_XXS MMVQ not measured (off by default there, `GGML_VK_FORCE_MMVQ=1`). IQ2_XXS is on:
   Qwen3.6-35B-A3B UD-IQ2_XXS tg128 18.55 (fp16 for IQ2_XXS) vs 19.70 t/s (MMVQ forced), 4 alternating rounds, f32e39e.
 - Lunar Lake: the phase 2 shape of the flash attention decode costs Qwen3.6-35B-A3B about 0.8% at depth 12288
