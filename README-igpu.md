@@ -391,6 +391,11 @@ last two tables) alternating rounds, t/s:
 | gpt-oss-20b UD-Q4_K_XL, `-fa 1` q8_0, GQA fold of 4 | 13.05 | 13.92 | +7% |
 | same, f16 (not used) | 12.53 | 11.73 | -6% |
 
+Rechecked on the committed build ef7d063 (`igpu-check-mtl.ps1`, 2026-12-01, Core Ultra 5 135H, driver 32.0.101.9028,
+3 rounds, the new default always ran first): Gemma-4 `-fa 1` f16 12.24 vs 10.74 t/s with `GGML_VK_XE1_FA_DECODE_RS4=1`
+(+14%, faster in every round), q8_0 11.83 vs 11.72; gpt-oss q8_0 14.42 vs 13.61 with `GGML_VK_XE1_FA_NO_GQA_FOLD=1`
+(+6%, every round). `test-backend-ops -o FLASH_ATTN_EXT`: head size 512 148/148, head size 64 2057/2057.
+
 Tried, not changed:
 - Fewer rows for the q8_0 prefill tiles (no spills then): pp512 at d16384 Qwen3.6 99.6 -> 73.2 (8 rows) / 51.4 (4 rows),
   Gemma-4 61.2 -> 40.4 / 37.7. The spills cost less than the smaller tiles.
