@@ -104,8 +104,9 @@ layout (constant_id = 2) const uint NUM_COLS = 1;
     }
 
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-// apply the fused ops to one reduced value and write it
+// apply the weight scale and the fused ops to one reduced value and write it (also used by the MMVQ lane split)
 void store_result(FLOAT_TYPE v, const in uint32_t j, const in uint32_t d_offset, const in uint32_t row) {
+    APPLY_WEIGHT_SCALE(v, row);
 #ifdef MUL_MAT_ID
     if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
         v += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + row]);
@@ -142,7 +143,6 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-                APPLY_WEIGHT_SCALE(temp[j][n], first_row + n);
                 store_result(temp[j][n], j, d_offset, first_row + n);
             }
         }
