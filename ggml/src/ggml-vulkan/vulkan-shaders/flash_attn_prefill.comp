@@ -70,6 +70,10 @@ layout (constant_id = 12) const uint Flags = 0;
 layout (constant_id = 13) const uint SubGroupSize = 16;
 layout (constant_id = 14) const uint gqa_fold = 1;
 layout (constant_id = 15) const uint BiasBins = 0;
+// QK split along HSK: subgroups with sg / qk_sg < qk_split compute the scores of their row group for
+// HSK / qk_split columns, the partial sums are added in shared memory before the softmax.
+// 1 = only qk_sg subgroups do QK.
+layout (constant_id = 16) const uint qk_split = 1;
 
 #define UNALIGNED_SEQ_LEN_BIT (1 << 0)
 #define UNALIGNED_Q_STRIDE_BIT (1 << 1)
@@ -99,13 +103,17 @@ const uint m_vert_groups = folded_row_wg / SubGroupSize;
 const uint m_hori_groups = sg_count / m_vert_groups;
 const uint m_loops = (step_p + m_hori_groups - 1) / m_hori_groups;
 
+const bool k_in_shmem = HSK <= 576;
+// q_reg is HSK / qk_split here and Q is only in registers
+const bool qk_split_on = qk_split > 1 && k_in_shmem;
+const uint qk_split_sg = qk_split_on ? qk_sg * qk_split : qk_sg;
+
 const uint matq_count = q_reg / TK;
-const uint q_shmem = HSK - q_reg;
+const uint q_shmem = qk_split_on ? 0 : HSK - q_reg;
 const uint matq_shmem_count = q_shmem / TK;
 const uint max_q_reg_staging = shmem_size / 2 / Wr;
 
 const bool intel_gpu = (Flags & INTEL_GPU_BIT) != 0;
-const bool k_in_shmem = HSK <= 576;
 const bool v_in_shmem = HSK <= 128 && HSV <= 128;
 const bool mask_in_shmem = folded_row_wg <= 64;
 
@@ -126,6 +134,9 @@ const uint ksh_base = (psh_base + psh_size) * 2;
 const uint pvsh_base = ksh_base / 2;
 const uint msh_base = ksh_base + ksh_size;
 const uint vsh_oob_staging_base = ksh_base / 4;
+// partial scores of HSK slices 1..qk_split-1 (slice 0 goes to psh), f32, 16 byte aligned
+const uint partsh_base = (msh_base + msh_size + 7) / 8 * 4;
+const uint partsh_slice = Wr * step_p;
 
 const uint sg_mat_reduce = SubGroupSize / TN;
 const uint softmax_loops = step_p / sg_mat_reduce;
@@ -192,6 +203,10 @@ void main() {
     } else {
         q_offset = (q_offset * p.nbq1 + batch_idx * p.nbq3 + (head_q_idx * gqa_fold + sg_o_r_h) * p.nbq2) + lane_r;
     }
+    if (qk_split_on) {
+        // HSK slice sg_o_c of the row group sg_o_r
+        q_offset += aligned_q_stride ? sg_o_c * q_reg / 8 : sg_o_c * q_reg;
+    }
     uint k_base;
     if (k_in_shmem) {
         k_base = (batch_k_idx * p.nbk3 + head_k_idx * p.nbk2) / k_col;
@@ -246,7 +261,7 @@ void main() {
     uint ksh_offset[k_loops];
     bool mask_load_k[k_loops];
 
-    if (q_reg <= max_q_reg_staging) {
+    if (!qk_split_on && q_reg <= max_q_reg_staging) {
         if (sg < qk_sg) {
             if (aligned_q_stride) {
                 [[dont_unroll]] for (uint i = 0; i < q_reg / sg_mat_reduce / 8; ++i) {
@@ -276,7 +291,7 @@ void main() {
             }
         }
     } else {
-        if (sg < qk_sg) {
+        if (sg < qk_split_sg) {
             const uint coord_q = sg * TN * TK + qsh_base;
             [[unroll]] for (uint iq = 0; iq < q_reg / TK; ++iq) {
                 if (aligned_q_stride) {
@@ -412,7 +427,7 @@ void main() {
         }
 
         barrier();
-        if (qk_sg == sg_count || sg < qk_sg) {
+        if (qk_sg == sg_count || sg < qk_split_sg) {
             {
                 coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> PMat[matp_count];
                 coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> KMat[matp_count];
@@ -423,7 +438,7 @@ void main() {
                 [[unroll]] for (uint d0 = 0; d0 < matq_count; ++d0) {
                     if (k_in_shmem) {
                         [[unroll]] for (uint pc = 0; pc < matp_count; ++pc) {
-                            const uint coord = ksh_base + step_p * TK * d0 + TM * TK * pc;
+                            const uint coord = ksh_base + step_p * TK * (qk_split_on ? sg_o_c * matq_count + d0 : d0) + TM * TK * pc;
                             coopMatLoad(KMat[pc], F16Poolsh.F16sh, coord, TK, gl_CooperativeMatrixLayoutRowMajor);
                         }
                     } else {
@@ -495,18 +510,38 @@ void main() {
                     }
                 }
 
+                // slice 0 to psh, the other slices to partsh
+                const uint pstore_base = (qk_split_on && sg_o_c > 0) ? partsh_base + (sg_o_c - 1) * partsh_slice + sg_o_r * TN * step_p
+                                                                      : psh_base + sg * TN * step_p;
                 [[unroll]] for (uint pc = 0; pc < matp_count; ++pc) {
-                    coopMatStore(PMat[pc], F32Poolsh.F32sh, psh_base + TM * pc + sg * TN * step_p, step_p, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatStore(PMat[pc], F32Poolsh.F32sh, pstore_base + TM * pc, step_p, gl_CooperativeMatrixLayoutColumnMajor);
                 }
             }
+        }
 
-            subgroupBarrier();
+        if (qk_split_on) {
+            barrier();
+        }
+
+        if (qk_sg == sg_count || sg < qk_sg) {
+            if (!qk_split_on) {
+                subgroupBarrier();
+            }
 
             float Pf[softmax_loops];
             float Mnewf = Mf;
 
             [[unroll]] for (uint idx = 0; idx < softmax_loops; ++idx) {
                 Pf[idx] = F32Poolsh.F32sh[psh_load_offset + idx];
+            }
+
+            if (qk_split_on) {
+                const uint part_load_offset = psh_load_offset - psh_base + partsh_base;
+                [[unroll]] for (uint s = 0; s < qk_split - 1; ++s) {
+                    [[unroll]] for (uint idx = 0; idx < softmax_loops; ++idx) {
+                        Pf[idx] += F32Poolsh.F32sh[part_load_offset + s * partsh_slice + idx];
+                    }
+                }
             }
 
             if (mask_in_shmem) {
