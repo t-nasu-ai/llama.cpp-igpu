@@ -18,6 +18,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Token generation with a q8_0 KV cache, Xe2 | the Intel flash attention decode kernels read q8_0 K/V directly (dequantized on load) instead of falling back to the generic shader. `GGML_VK_XE_FA_NO_Q8_DECODE=1` restores the old behavior | measured on Lunar Lake |
 | Token generation with flash attention and an SWA mask, Xe2 | the Intel flash attention decode kernels skip KV chunks whose mask is -inf for every query row (SWA cells outside the window): phase 1 does not load K and writes P = 0, phase 2 does not load V or multiply for a block of such chunks (Gemma-4 31B tg64 at depth 12288 +9%). `GGML_VK_XE_FA_NO_MASK_SKIP=1` turns it off | measured on Lunar Lake |
 | Token generation with flash attention, Xe2, head size >= 256 | phase 2 of the Intel flash attention decode kernels (PV) uses blocks of 128 cells and 32 output columns per workgroup instead of 256 and 16 when pv_ratio <= 16 and the head size is a multiple of 32 (tg64 at depth 12288: Gemma-4 31B +4%, Qwen3.8-27B +2%, Gemma-4 26B-A4B +1.6%, Qwen3.6-35B-A3B -0.8%; depth 0 unchanged). `GGML_VK_XE2_FA_PH2_OLD_SHAPE=1` restores the old shape | measured on Lunar Lake |
+| Prefill with flash attention, Xe2, head size 256 / 512 | the Intel flash attention prefill kernel computed QK^T on 2 (head size 512) or 4 (256) of 16 subgroups; QK is now split along the head dimension in slices of 128 over 8 subgroups, the partial scores are added in shared memory (32 KV cells per iteration for head size 256, 16 for 512). pp1024 at depth 12288: Gemma-4 26B-A4B +12%, Gemma-4 31B +7%, Qwen3.8-27B +4%, Qwen3.6-35B-A3B unchanged; depth 0 unchanged. `GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT=1` restores the old kernel | measured on Lunar Lake |
 | Prefill with flash attention, Xe-LPG iGPU | the generic flash attention shader uses other tiles per head size and shader: head size 256, integer dot version (quantized K, e.g. `-ctk q8_0`): 16 query rows and 256 threads instead of 8 and 128; head size 256, f16: 4 rows and d split 4; head size 512 (Gemma-4 global layers): 256 threads, and 4 rows for f16. `GGML_VK_XE1_FA_DEFAULT_TILE=1` restores the old shapes | measured on Meteor Lake |
 | Token generation with flash attention, Xe-LPG iGPU | the generic flash attention shader uses 256 threads per workgroup instead of 128 when it runs one token (also with GQA rows); head size 512 uses 512 threads and half the KV splits, and with 8 GQA rows row split 8 instead of 4 (row split 4 spilled registers). `GGML_VK_XE1_FA_DECODE_WG128=1` restores 128, `GGML_VK_XE1_FA_DECODE_RS4=1` row split 4 | measured on Meteor Lake |
 | Token generation with flash attention and a quantized K cache, Xe-LPG iGPU | head size 64 (gpt-oss: 8 query heads per KV head, tile of 4 rows) ran without GQA; a workgroup now takes 4 query heads of one KV head (GQA fold). f16 keeps GQA off (slower). `GGML_VK_XE1_FA_NO_GQA_FOLD=1` turns it off | measured on Meteor Lake |
@@ -46,6 +47,10 @@ Measuring on the Meteor Lake laptop: run-to-run noise is 5-10%, and the machine 
 25-30%. Seen so far: the package power stuck near 40 W on AC until something switched the limit up, and thermal
 throttling (HWiNFO) with the room heated, gone with the heating off (about 20 C lower). Compare settings in
 alternating rounds within one session; treat absolute numbers from different sessions with care.
+The power and thermal state moves the numbers a lot on Meteor Lake and now and then on Lunar Lake: with Dell
+Optimizer "Ultra Performance", thermal throttling made Gemma-4 31B pp1024 at depth 12288 range 95-123 t/s within one
+session on Lunar Lake. The scripts write the Windows power plan and the AC state into `summary.md`, but the Dell
+Optimizer mode is not visible there (WMI and the registry show "Balanced" while Ultra Performance is on).
 
 ### Meteor Lake: upstream vs this fork
 
@@ -496,7 +501,8 @@ Where the time goes (`GGML_VK_PERF_LOGGER`, Gemma-4 31B):
   window of 1024; global layers 28 ms), 24% of the token. It reads the q8_0 cache at only 20-25 GB/s.
 - pp1024 at depth 12288 (10.6 s with the logger): quantized mat-muls 5.9 s at about 10 TFLOPS, flash attention
   4.0 s at 3.0 TFLOPS (global layers, 301 ms per layer) and 3.6 TFLOPS (SWA layers). This is why pp drops from
-  151 to 85 t/s with depth.
+  151 to 85 t/s with depth. The prefill kernel now splits QK over more subgroups, see "Flash attention prefill: QK
+  split" below.
 
 KV cache type at depth 12288 (t/s, median of 2 alternating rounds):
 
@@ -603,6 +609,47 @@ At depth 12288 Gemma-4 26B-A4B was faster in every round (+0.3-2.8%), Qwen3.6-35
 subgroups in flight: 8 per 32 columns of each KV head. With few KV heads (Qwen3.6-35B-A3B probably 2 x 256, 128
 subgroups) that is likely too few for the Arc 140V; the dense models and Gemma-4 26B-A4B have 256 or more. Not
 verified with per-call times; the shape is kept since the loss is below the run-to-run noise.
+
+#### Flash attention prefill: QK split (Lunar Lake)
+
+In the Intel prefill kernel (`flash_attn_prefill.comp`) a workgroup of 16 subgroups holds 256 / (head size / 64)
+query rows: 32 for head size 512, 64 for 256. Only rows / 16 subgroups computed QK^T (2 for head size 512, 4 for
+256), the others waited at the barrier; all 16 shared the PV product. Now 8 subgroups compute QK: each takes its
+16 rows and 128 of the head dimension, keeps that part of Q in registers (no Q in shared memory any more), and the
+partial scores are added in shared memory before the softmax. KV cells per iteration: 32 for head size 256, 16 for
+512 (32 does not fit in 48 KB there).
+
+Shapes tried (`fa-prefill-sweep.ps1`, probe patch), Gemma-4 31B / Qwen3.8-27B, pp1024 at depth 12288, flash
+attention ms per call in the last graph, median of 2 alternating rounds (GFLOPS in brackets):
+
+| Shape | Gemma-4 31B head 256 (SWA) | Gemma-4 31B head 512 (global) | Qwen3.8-27B head 256 |
+|---|---|---|---|
+| old (QK on rows / 16 subgroups) | 16.0 (4,296) | 258.1 (3,480) | 71.9 (4,659) |
+| QK on all 16 subgroups, 16 cells | 20.3 (3,385) | 217.2 (4,116) | 75.1 (4,465) |
+| slices of 128 (8 subgroups), 16 cells | 18.5 (3,710) | 198.6 (4,499) | 71.4 (4,707) |
+| slices of 128, 32 cells (head size 256 only) | 15.2 (4,507) | - | 63.5 (5,282) |
+| 512 threads (twice the rows, half the K/V reads), 16 cells | 20.2 (3,408) | 259.8 (3,439) | 89.3 (3,751) |
+
+- Fewer slices were faster than one slice per subgroup (less to add up), and 16 instead of 32 cells per iteration
+  cost head size 256 more than the split gained.
+- Twice the rows per workgroup did not help, so the kernel is not limited by reading K/V.
+- The new default takes the best row per head size: slices of 128, 32 cells for head size 256, 16 for 512.
+
+New default vs `GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT=1` (`fa-prefill-check.ps1`, build ef7d063 + patch, q8_0 K/V,
+`-ub 1024 -b 1024`, Dell Optimizer Ultra Performance, pp1024 t/s, median of alternating rounds):
+
+| Model | Depth | old | new | |
+|---|---|---|---|---|
+| Gemma-4 31B UD-Q3_K_XL (6 rounds) | 12288 | 112.82 | 121.06 | +7%, faster in 5 of 6 rounds |
+| Qwen3.8-27B UD-Q3_K_XL (3 rounds) | 12288 | 146.92 | 152.53 | +4%, never slower |
+| Gemma-4 26B-A4B UD-IQ4_NL (3 rounds) | 12288 | 512.97 | 574.96 | +12%, +11-14% per round |
+| Qwen3.6-35B-A3B UD-IQ3_S (3 rounds) | 12288 | 538.30 | 537.97 | unchanged |
+| all four | 0 | | | unchanged |
+
+Gemma-4 26B-A4B flash attention per call: head size 512 141.6 -> 111.4 ms, 256 6.6 -> 6.1 ms. Qwen3.6-35B-A3B
+head size 256 46.0 -> 42.4 ms, too small a part of its prefill to show in pp. `test-backend-ops -o FLASH_ATTN_EXT`
+(head size 256 / 512) passes 339/339 with the new and the old kernel; with the last slice of the partial scores
+left out, 93 cases fail.
 
 ### Long context prefill on Meteor Lake (flash attention)
 
@@ -734,6 +781,7 @@ All mat-vecs together, per token, from the profile run (before the "new" rows ab
 - `GGML_VK_XE1_FA_DECODE_RS4=1`: Xe-LPG, token generation with head size 512 keeps row split 4 (old behavior)
 - `GGML_VK_XE1_FA_NO_GQA_FOLD=1`: Xe-LPG, a quantized K cache with more GQA heads than tile rows runs without GQA (old behavior)
 - `GGML_VK_XE2_FA_PH2_OLD_SHAPE=1`: Xe2, the flash attention decode phase 2 keeps blocks of 256 cells and 16 output columns for head size >= 256 (old behavior)
+- `GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT=1`: Xe2, the flash attention prefill kernel computes QK on rows / 16 subgroups for head size 256 / 512 (old behavior)
 - `GGML_VK_XE_FA_NO_DEQUANT=1`: a quantized KV cache converted to f16 for prefill does not use the Intel flash attention kernels (old behavior)
 - `GGML_VK_GDN_TB=N`: Gated DeltaNet (Intel variant) tokens per shared memory block for calls of up to 1024 tokens (Xe2 default 8, others 1)
 - `GGML_VK_MMVQ_IQ_SHMEM=1`: IQ2/IQ3 MMVQ copy the (bit-packed) grid table into shared memory per workgroup instead of reading it from a storage buffer

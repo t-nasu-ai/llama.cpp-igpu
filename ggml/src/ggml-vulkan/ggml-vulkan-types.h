@@ -1510,6 +1510,7 @@ struct vk_xe_fa_tuning_params {
         uint32_t sg_col;
         uint32_t acc_count;
         uint32_t pipeline_flag;
+        uint32_t qk_split;
     } prefill_params;
 
     struct {

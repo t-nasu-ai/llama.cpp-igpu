@@ -1612,78 +1612,118 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
     GGML_ASSERT(hsv % tm == 0);
 
     if (use_prefill) {
-        sg_per_gw = sg_sz == 8 ? 32 : 16;
-        uint32_t wg_sz = sg_per_gw * sg_sz;
-        uint32_t output_div = hsk > 256 ? 8 : hsk > 160 ? 4 : hsk > 64 ? 2 : 1;
-        uint32_t p_per_iter = intel_gpu ? (hsk > 256 ? 16 : 32) : 16;
-        uint32_t q_in_reg = hsk > 512 ? hsk - 384 : std::min(128u, hsk);
-        uint32_t q_in_shmem = hsk - q_in_reg;
-        uint32_t wg_row = 256u / output_div;
-        uint32_t gqa_fold = (pipeline_state.multi_head_mask || qk_ratio != pv_ratio) ? 1 : 16;
-        uint32_t max_fold_rows = sg_sz <= 16 ? 16 : 8;
+        // Xe2, head size 256 / 512: only wg_row / tn subgroups would compute QK (2 of 16 for head size 512).
+        // Split QK along HSK into slices of 128 over qk_split * wg_row / tn subgroups; the partial scores
+        // are added in shared memory. GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT=1 keeps QK on wg_row / tn subgroups.
+        static const bool xe2_no_qk_split = getenv("GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT") != nullptr;
 
-        while (gqa_fold > 1 && (qk_ratio % gqa_fold != 0 || gqa_fold * output_div > max_fold_rows)) {
-            gqa_fold = gqa_fold / 2;
+        // returns false if the shape with the split does not fit; the shape without split is always taken
+        auto try_shape = [&](uint32_t qk_split, uint32_t step_req) -> bool {
+            sg_per_gw = sg_sz == 8 ? 32 : 16;
+            uint32_t wg_sz = sg_per_gw * sg_sz;
+            uint32_t output_div = hsk > 256 ? 8 : hsk > 160 ? 4 : hsk > 64 ? 2 : 1;
+            uint32_t p_per_iter = intel_gpu ? (hsk > 256 ? 16 : 32) : 16;
+            uint32_t q_in_reg = hsk > 512 ? hsk - 384 : std::min(128u, hsk);
+            uint32_t q_in_shmem = hsk - q_in_reg;
+            uint32_t wg_row = 256u / output_div;
+            uint32_t gqa_fold = (pipeline_state.multi_head_mask || qk_ratio != pv_ratio) ? 1 : 16;
+            uint32_t max_fold_rows = sg_sz <= 16 ? 16 : 8;
+
+            while (gqa_fold > 1 && (qk_ratio % gqa_fold != 0 || gqa_fold * output_div > max_fold_rows)) {
+                gqa_fold = gqa_fold / 2;
+            }
+
+            uint32_t mask_row = wg_row / gqa_fold;
+            bool k_in_shmem = hsk <= 576u;
+
+            uint32_t qk_sg = wg_row / tn;
+            if (qk_split > 1) {
+                if (!k_in_shmem || wg_row % tn != 0 || qk_sg * qk_split > sg_per_gw || hsk % (qk_split * tk) != 0 ||
+                    hsk / qk_split > 128) {
+                    return false;
+                }
+                p_per_iter = step_req;
+                q_in_reg = hsk / qk_split;
+                q_in_shmem = 0;
+            }
+
+            uint32_t k_col = (hsk % 64 == 0 && hsk <= 512 && wg_sz <= 256) ? 8 : 4;
+            uint32_t k_loops = CEIL_DIV(hsk * p_per_iter, k_col * wg_sz);
+
+            bool v_in_shmem = hsk <= 128u && hsv <= 128u;
+            bool emf_in_shmem = wg_row / matrix_mnk[1] != sg_per_gw;
+            bool mask_in_shmem = mask_row <= 64;
+            size_t shmem_q_sz = q_in_shmem * wg_row * sizeof(ggml_fp16_t);
+            size_t shmem_oob_staging_sz = sg_per_gw * tm * tk * sizeof(ggml_fp16_t);
+            size_t shmem_mask_sz = mask_in_shmem ? (mask_row * p_per_iter * sizeof(ggml_fp16_t)) : 0;
+            size_t shmem_k_sz = k_in_shmem ? (k_loops * k_col * wg_sz * sizeof(ggml_fp16_t)) : shmem_oob_staging_sz;
+            size_t shmem_v_sz = v_in_shmem ? (hsv * p_per_iter * sizeof(ggml_fp16_t)) : 0;
+            size_t shmem_p_sz = wg_row * p_per_iter * sizeof(float);
+            size_t shmem_emf_sz = emf_in_shmem ? (wg_row * sizeof(float)) : 0;
+            size_t shmem_pv_sz = intel_gpu ? 0 : (sg_per_gw * tm * tn * sizeof(float));
+
+            // Reuse section sits at tail of shmem, reused with k + mask/kv oob staging/pv staging
+            size_t shmem_reuse_sz = shmem_k_sz + shmem_mask_sz;
+            // When v is not in shmem, its staging reuses the k + mask region; size the reuse section to the larger of the two
+            shmem_reuse_sz = v_in_shmem ? shmem_reuse_sz : std::max(shmem_reuse_sz, shmem_oob_staging_sz);
+            shmem_reuse_sz = std::max(shmem_pv_sz, shmem_reuse_sz);
+
+            // Q shmem size check for prologue staging is safe to bypass:
+            // 1. Prologue q staging shmem is released right after prologue, so it never overlaps other shmem sections
+            // 2. Extreme large hsk one-time q staging is capped within shader (max_q_reg_staging = shmem_size / 2 / Wr)
+            shmem_sz = shmem_q_sz + shmem_reuse_sz + shmem_v_sz + shmem_p_sz + shmem_emf_sz;
+            if (qk_split > 1) {
+                // partial scores of slices 1..qk_split-1 after the mask (16 byte aligned); Q staging in the prologue
+                shmem_sz = ROUNDUP_POW2(shmem_sz, 16) + (qk_split - 1) * wg_row * p_per_iter * sizeof(float);
+                shmem_sz = std::max(shmem_sz, (size_t) wg_sz * tk * sizeof(ggml_fp16_t));
+                if (shmem_sz > device->properties.limits.maxComputeSharedMemorySize) {
+                    return false;
+                }
+            }
+
+            uint32_t sg_col = hsv / tm;
+            uint32_t pipeline_flag = 0;
+            sg_col = (sg_col + output_div - 1) / output_div;
+            sg_col = sg_col * tm;
+            if (pipeline_state.unaligned_seq_len) {
+                pipeline_flag |= 1 << 0;
+            }
+
+            if (pipeline_state.unaligned_q) {
+                pipeline_flag |= 1 << 1;
+            }
+
+            if (pipeline_state.partial_row_mask) {
+                pipeline_flag |= 1 << 2;
+            }
+
+            if (intel_gpu) {
+                pipeline_flag |= 1 << 3;
+            }
+
+            params.workgroup_size = { wg_sz };
+            params.subgroup_size = { sg_sz };
+            params.shmem_sz = shmem_sz;
+            params.prefill_params.pipeline_flag = pipeline_flag;
+            params.prefill_params.wg_row = wg_row;
+            params.prefill_params.gqa_fold = gqa_fold;
+            params.prefill_params.qk_split = qk_split;
+            params.prefill_params.q_in_reg = q_in_reg;
+            params.prefill_params.p_per_iter = p_per_iter;
+            params.prefill_params.sg_col = sg_col;
+            params.prefill_params.acc_count = tm == 8 ? (sg_col % 16 == 0 ? 2 : 1) : 1;
+            return true;
+        };
+
+        bool done = false;
+        if (device->architecture == INTEL_XE2 && !xe2_no_qk_split && (hsk == 256 || hsk == 512)) {
+            // 32 KV cells per iteration if the partial scores fit, else 16
+            // (Arc 140V, pp1024 at depth 12288: fewer slices and 32 cells were faster than one slice per subgroup)
+            done = try_shape(hsk / 128, 32) || try_shape(hsk / 128, 16);
         }
-
-        uint32_t mask_row = wg_row / gqa_fold;
-        uint32_t k_col = (hsk % 64 == 0 && hsk <= 512 && wg_sz <= 256) ? 8 : 4;
-        uint32_t k_loops = CEIL_DIV(hsk * p_per_iter, k_col * wg_sz);
-
-        bool k_in_shmem = hsk <= 576u;
-        bool v_in_shmem = hsk <= 128u && hsv <= 128u;
-        bool emf_in_shmem = wg_row / matrix_mnk[1] != sg_per_gw;
-        bool mask_in_shmem = mask_row <= 64;
-        size_t shmem_q_sz = q_in_shmem * wg_row * sizeof(ggml_fp16_t);
-        size_t shmem_oob_staging_sz = sg_per_gw * tm * tk * sizeof(ggml_fp16_t);
-        size_t shmem_mask_sz = mask_in_shmem ? (mask_row * p_per_iter * sizeof(ggml_fp16_t)) : 0;
-        size_t shmem_k_sz = k_in_shmem ? (k_loops * k_col * wg_sz * sizeof(ggml_fp16_t)) : shmem_oob_staging_sz;
-        size_t shmem_v_sz = v_in_shmem ? (hsv * p_per_iter * sizeof(ggml_fp16_t)) : 0;
-        size_t shmem_p_sz = wg_row * p_per_iter * sizeof(float);
-        size_t shmem_emf_sz = emf_in_shmem ? (wg_row * sizeof(float)) : 0;
-        size_t shmem_pv_sz = intel_gpu ? 0 : (sg_per_gw * tm * tn * sizeof(float));
-
-        // Reuse section sits at tail of shmem, reused with k + mask/kv oob staging/pv staging
-        size_t shmem_reuse_sz = shmem_k_sz + shmem_mask_sz;
-        // When v is not in shmem, its staging reuses the k + mask region; size the reuse section to the larger of the two
-        shmem_reuse_sz = v_in_shmem ? shmem_reuse_sz : std::max(shmem_reuse_sz, shmem_oob_staging_sz);
-        shmem_reuse_sz = std::max(shmem_pv_sz, shmem_reuse_sz);
-
-        // Q shmem size check for prologue staging is safe to bypass:
-        // 1. Prologue q staging shmem is released right after prologue, so it never overlaps other shmem sections
-        // 2. Extreme large hsk one-time q staging is capped within shader (max_q_reg_staging = shmem_size / 2 / Wr)
-        shmem_sz = shmem_q_sz + shmem_reuse_sz + shmem_v_sz + shmem_p_sz + shmem_emf_sz;
-
-        uint32_t sg_col = hsv / tm;
-        uint32_t pipeline_flag = 0;
-        sg_col = (sg_col + output_div - 1) / output_div;
-        sg_col = sg_col * tm;
-        if (pipeline_state.unaligned_seq_len) {
-            pipeline_flag |= 1 << 0;
+        if (!done) {
+            try_shape(1, 0);
         }
-
-        if (pipeline_state.unaligned_q) {
-            pipeline_flag |= 1 << 1;
-        }
-
-        if (pipeline_state.partial_row_mask) {
-            pipeline_flag |= 1 << 2;
-        }
-
-        if (intel_gpu) {
-            pipeline_flag |= 1 << 3;
-        }
-
-        params.workgroup_size = { wg_sz };
-        params.subgroup_size = { sg_sz };
-        params.shmem_sz = shmem_sz;
-        params.prefill_params.pipeline_flag = pipeline_flag;
-        params.prefill_params.wg_row = wg_row;
-        params.prefill_params.gqa_fold = gqa_fold;
-        params.prefill_params.q_in_reg = q_in_reg;
-        params.prefill_params.p_per_iter = p_per_iter;
-        params.prefill_params.sg_col = sg_col;
-        params.prefill_params.acc_count = tm == 8 ? (sg_col % 16 == 0 ? 2 : 1) : 1;
     } else {
         auto upper_power_of_2 = [&](uint32_t in) {
             GGML_ASSERT(in != 0);
@@ -4063,7 +4103,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                          pipeline_state.HSK, pipeline_state.HSV, pipeline_state.qk_ratio, xe_fa_params.prefill_params.p_per_iter,
                                          xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.prefill_params.q_in_reg, shmem_sz, xe_fa_params.prefill_params.acc_count,
                                          xe_fa_params.prefill_params.pipeline_flag, xe_fa_params.subgroup_size[0], xe_fa_params.prefill_params.gqa_fold,
-                                         pipeline_state.bias_bins };
+                                         pipeline_state.bias_bins, xe_fa_params.prefill_params.qk_split };
             ggml_vk_create_pipeline(device, pipelines, "xe_fa_prefill", fa_prefill_cm1_len, fa_prefill_cm1_data, "main", 8, sizeof(vk_xe_fa_push_constants), { xe_fa_params.prefill_params.gqa_fold, xe_fa_params.prefill_params.wg_row / xe_fa_params.prefill_params.gqa_fold, 1 }, sc, 1, false, true, xe_fa_params.subgroup_size[0]);
         }
     }
