@@ -54,21 +54,25 @@ Optimizer mode is not visible there (WMI and the registry show "Balanced" while 
 
 ### Meteor Lake: upstream vs this fork
 
-`bench-compare.ps1`, 2026-11-22 (second run): Core Ultra 5 135H, driver 32.0.101.9028, Dell Optimizer "Ultra Performance",
-on AC. Upstream 8d60873 vs this fork 9db50c9, `llama-bench` defaults, 3 alternating rounds (2 at depth 16384), median t/s:
+`bench-compare.ps1`, 2026-12-02 (evening run): Core Ultra 5 135H, driver 32.0.101.9028, Dell Optimizer "Ultra
+Performance", on AC. Upstream 441d045 vs this fork 10dc17a (rebased onto 441d045), `llama-bench` defaults,
+3 alternating rounds (2 at depth 16384), median t/s:
 
 | model | pp512 upstream | pp512 fork | tg128 upstream | tg128 fork |
 |---|---|---|---|---|
-| Qwen3.6-35B-A3B UD-IQ2_XXS | 68.2 | 229.3 (3.36x) | 15.0 | 23.7 (1.58x) |
-| Qwen3.6-35B-A3B UD-IQ3_S | 77.8 | 209.6 (2.69x) | 14.9 | 19.3 (1.30x) |
-| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 33.9 | 71.6 (2.11x) | 18.7 | 31.4 (1.68x) |
-| Gemma-4 26B-A4B UD-IQ4_NL | 86.9 | 187.9 (2.16x) | 14.5 | 16.0 (1.10x) |
-| gpt-oss-20b UD-Q4_K_XL | 303.7 | 331.9 (1.09x) | 20.6 | 21.7 (1.05x) |
-| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 48.3 | 109.5 (2.27x) | 11.8 | 16.8 (1.42x) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 72.8 | 233.1 (3.20x) | 16.3 | 24.9 (1.53x) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 79.4 | 212.5 (2.68x) | 15.7 | 20.0 (1.28x) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 35.7 | 72.8 (2.04x) | 19.6 | 32.4 (1.66x) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 84.4 | 191.0 (2.26x) | 14.9 | 16.4 (1.10x) |
+| gpt-oss-20b UD-Q4_K_XL | 306.1 | 344.2 (1.12x) | 21.3 | 22.7 (1.07x) |
+| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 50.6 | 111.9 (2.21x) | 12.7 | 17.5 (1.38x) |
 
-Medians, because single rounds dropped (gpt-oss fork tg128 16.6 in the first round, 21.7 and 22.0 after it).
-Compared with the first run of the day (fork 02d5e70 the day before: Gemma-4 tg 0.99x, gpt-oss 1.01x), Gemma-4 tg is
-now 1.10x (dense Q8_0 MMVQ) and gpt-oss 1.05x (MXFP4 MoE MMVQ).
+The ratios are close to the run before the rebase (2026-11-22, upstream 8d60873 vs fork 9db50c9: 3.36x / 2.69x /
+2.11x / 2.16x / 1.09x for pp512, 1.58x / 1.30x / 1.68x / 1.10x / 1.05x for tg128). A run at noon the same day was
+5-20% slower for both builds (heat), with the same ratios. A run against upstream 94be107 (20 commits after 441d045)
+gave upstream Qwen3.6 tg128 17.5 (IQ3_S) and 17.9 (IQ2_XXS), about 10% more than 441d045 in the evening run; the fork
+was unchanged (19.8 / 24.0). Upstream #32915 (IQ1/IQ2/IQ3 grid tables in a storage buffer) is the likely cause; it
+comes into the fork with the next rebase.
 
 The fork's prefill numbers are higher than in the older tables below (Qwen3.6 UD-IQ3_S pp512 about 210 now, 123-145
 then; at depth 16384 with a q8_0 cache 69 then, 110 now). It is not the rebase (the release before it, 4ea9498, also
@@ -79,28 +83,24 @@ re-measured.
 
 ### Lunar Lake: upstream vs this fork
 
-`bench-compare.ps1`, 2026-11-28: Core Ultra 7 268V (Arc 140V), driver 32.0.101.9028, Windows power mode best
-performance, on AC. This fork bb9189c (rebased onto upstream 15fcfc7) vs upstream, `llama-bench` defaults,
-3 alternating rounds (2 at depth 16384), median t/s. Upstream was 4c73444 (7 commits after 15fcfc7) for all rows but
-Gemma-4, which was re-run against 15fcfc7 (see the note below the table):
+`bench-compare.ps1`, 2026-12-02: Core Ultra 7 268V (Arc 140V), driver 32.0.101.9028, Windows power mode best
+performance, on AC. Upstream 441d045 vs this fork 10dc17a (rebased onto 441d045), `llama-bench` defaults,
+3 alternating rounds (2 at depth 16384), median t/s:
 
 | model | pp512 upstream | pp512 fork | tg128 upstream | tg128 fork |
 |---|---|---|---|---|
-| Qwen3.6-35B-A3B UD-IQ2_XXS | 578.3 | 641.1 (1.11x) | 27.0 | 36.0 (1.33x) |
-| Qwen3.6-35B-A3B UD-IQ3_S | 619.5 | 621.6 (1.00x) | 24.2 | 32.3 (1.34x) |
-| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 858.5 | 855.9 (1.00x) | 41.9 | 46.9 (1.12x) |
-| Gemma-4 26B-A4B UD-IQ4_NL (upstream 15fcfc7) | 796.3 | 795.2 (1.00x) | 21.3 | 24.0 (1.13x) |
-| gpt-oss-20b UD-Q4_K_XL | 989.9 | 986.3 (1.00x) | 31.4 | 33.0 (1.05x) |
-| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 168.6 | 446.2 (2.65x) | 19.2 | 28.2 (1.47x) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 650.8 | 654.4 (1.01x) | 27.0 | 36.4 (1.35x) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 638.6 | 640.9 (1.00x) | 25.6 | 33.3 (1.30x) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 862.3 | 863.1 (1.00x) | 41.4 | 46.6 (1.12x) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 828.6 | 830.5 (1.00x) | 21.7 | 24.6 (1.13x) |
+| gpt-oss-20b UD-Q4_K_XL | 987.3 | 984.8 (1.00x) | 31.6 | 33.1 (1.05x) |
+| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 172.7 | 460.5 (2.67x) | 19.2 | 27.4 (1.43x) |
 
-The fork numbers match the run before the rebase (2026-11-24, fork 1f9f04f on upstream 212c547) within noise:
-tg128 32.7 / 36.6 / 45.9 / 24.1 / 33.1 then, 32.3 / 36.0 / 46.9 / 24.1 / 33.0 now. Upstream IQ2_XXS pp512 had one
-fast round (573-636), so its 1.11x is noise.
-
-Upstream 4c73444 sends Gemma-4's MoE down experts to the CPU on Vulkan: #28898 (quant scales for fp8 and nvfp4) loads
-Gemma-4's per-expert scale as the scale of `ffn_down_exps`, and Vulkan's `supports_op` rejects ops with a weight
-scale. Upstream Gemma-4 at 4c73444: pp512 216.4, tg128 17.5 (15fcfc7: 796.3 and 21.3). The other models have no
-weight scales. The next rebase brings this into the fork unless upstream fixes it first.
+The fork numbers match the run before (2026-11-28, fork bb9189c on upstream 15fcfc7) within noise: tg128 36.0 / 32.3 /
+46.9 / 24.0 / 33.0 then, 36.4 / 33.3 / 46.6 / 24.6 / 33.1 now. At depth 16384 pp512 went from 446.2 to 460.5 (prefill
+QK split) and tg128 from 28.2 to 27.4 (2 rounds each; the phase 2 shape costs Qwen3.6 about 0.8%, the rest is noise).
+Gemma-4 runs on the GPU in upstream again: upstream #29791 applies the weight scales on Vulkan (4c73444 had sent its
+MoE down experts to the CPU: pp512 216.4, tg128 17.5).
 
 On Lunar Lake prefill at short context runs on the same FP16 XMX matmuls as upstream; the fork's gains are token
 generation and long context with a quantized KV cache. Note: the older Lunar Lake tables below that name
