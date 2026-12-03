@@ -927,6 +927,11 @@ Gemma 4 it model this way; use Qwen or Bonsai for KLD checks, or a greedy output
   Gemma-4's MoE down experts run on the GPU again (the issue under "Lunar Lake: upstream vs this fork"). The fork's
   MMVQ lane split (default for IQ3_S / IQ4_NL MoE on Xe2, e.g. Gemma-4 26B-A4B down) now applies the scale as well.
   Upstream vs this fork after this rebase is not measured yet.
+- After the rebase onto upstream ee46715 (2026-12-03): upstream #32915 keeps the IQ1/IQ2/IQ3 grid tables in one
+  device buffer (`vk_iq_grids`). The fork's MMVQ grid buffer variants now bind the range of that buffer that holds
+  their table, instead of five buffers of their own. Lunar Lake, `bench-compare.ps1`, 3 alternating rounds, fork
+  before (09ffbd4) vs after (401e68f): Qwen3.6-35B-A3B UD-IQ3_S pp512 614 -> 653 (1.06x), pp512 at depth 16384
+  456 -> 487 (1.07x), all tg128 and the other models within 3%.
 - Meteor Lake: IQ2_XS / IQ3_XXS MMVQ not measured (off by default there, `GGML_VK_FORCE_MMVQ=1`). IQ2_XXS is on:
   Qwen3.6-35B-A3B UD-IQ2_XXS tg128 18.55 (fp16 for IQ2_XXS) vs 19.70 t/s (MMVQ forced), 4 alternating rounds, f32e39e.
 - Lunar Lake: the phase 2 shape of the flash attention decode costs Qwen3.6-35B-A3B about 0.8% at depth 12288
