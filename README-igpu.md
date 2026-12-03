@@ -887,6 +887,19 @@ base. With up to 8 tokens the dense and the MoE mat-muls stay on the mat-vec pat
   GDN op replays the kept tokens of the last ubatch (`rs_replay`), which rounds differently from one token per call.
   Upstream does the same, so this is not a bug of the fork. On Intel the replay pipelines use the generic GDN shader,
   not the `skq` variant of this fork.
+- Recheck after the rebase onto upstream ee46715 (fork 3572e9c), Lunar Lake, f16 KV, `--temp 0`, a 10.5k-token
+  prompt (C++ source), 1500 tokens, MTP with `--spec-draft-n-max` 7 and 3, `mtp-recheck.ps1`:
+
+  | Model, build | no spec, 2 runs | MTP n7 vs n3 | MTP vs no spec | KLD ub8 vs ub1 |
+  |---|---|---|---|---|
+  | Qwen3.8-27B UD-IQ4_XS + `mtp-Qwen3.8-27B-Q4_0`, fork | identical | identical (382 / 135 rejected) | from char 304 | 0.000000, 100% |
+  | Ternary-Bonsai-2.5-27B Q2_0, fork | identical | identical (291 / 125 rejected) | from char 914 | 0.000000, 100% |
+  | Qwen3.8-27B, upstream ee46715 | identical | differ from char 292 | n3 from 291, n7 from 1365 | - |
+  | Ternary-Bonsai-2.5-27B, upstream ee46715 | identical | identical | from char 370 | - |
+
+  In the fork the outputs do not depend on the draft length, so the rollback is exact. The split from the run
+  without speculation comes early (70-90 tokens) in upstream too: with MTP the context uses `rs_replay`, which also
+  changes the prompt processing, and near-tied tokens flip. Upstream Qwen3.8 also depends on the draft length.
 
 Gemma 4 it models: do not judge KLD or PPL on raw text. On raw text Gemma-4-26B-A4B-it is not a working language
 model, and any rounding change moves its predictions: CPU ub64 vs ub512 (IQ4_NL) gives KLD 0.21, CPU repack on/off
