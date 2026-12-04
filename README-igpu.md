@@ -54,8 +54,8 @@ Optimizer mode is not visible there (WMI and the registry show "Balanced" while 
 
 ### Meteor Lake: upstream vs this fork
 
-`bench-compare.ps1`, 2026-12-04 (evening): Core Ultra 5 135H, driver 32.0.101.9028, Windows power mode best
-performance, on AC. Upstream ee46715 vs this fork d961411 (rebased onto ee46715), `llama-bench` defaults,
+`bench-compare.ps1`, 2026-12-04 (evening): Core Ultra 5 135H, driver 32.0.101.9028, Dell Optimizer "Ultra
+Performance", on AC. Upstream ee46715 vs this fork d961411 (rebased onto ee46715), `llama-bench` defaults,
 3 alternating rounds (2 at depth 16384), median t/s:
 
 | model | pp512 upstream | pp512 fork | tg128 upstream | tg128 fork |
@@ -68,7 +68,7 @@ performance, on AC. Upstream ee46715 vs this fork d961411 (rebased onto ee46715)
 | Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 49.6 | 112.4 (2.27x) | 13.2 | 17.4 (1.32x) |
 
 Two fork rounds were outliers (gpt-oss pp512 223, Qwen3-Coder pp512 61); the medians leave them out. Against the
-run before (2026-12-02 evening, upstream 441d045 vs fork 10dc17a, Dell Optimizer "Ultra Performance"): upstream
+run before (2026-12-02 evening, upstream 441d045 vs fork 10dc17a, same power setting): upstream
 tg128 of the IQ models went up, IQ2_XXS 16.3 -> 20.2 and IQ3_S 15.7 -> 18.5 (upstream #32915, IQ grid tables in a
 storage buffer). The fork stays within noise (tg128 24.9 / 20.0 / 32.4 / 16.4 / 22.7 then, 24.8 / 21.3 / 31.8 /
 16.0 / 22.4 now; depth 16384 111.9 / 17.5 then, 112.4 / 17.4 now), so the fork's lead on IQ token generation
@@ -84,8 +84,8 @@ re-measured.
 
 ### Lunar Lake: upstream vs this fork
 
-`bench-compare.ps1`, 2026-12-04: Core Ultra 7 268V (Arc 140V), driver 32.0.101.9028, Windows power mode best
-performance, on AC. Upstream ee46715 vs this fork ef44c32 (rebased onto ee46715), `llama-bench` defaults,
+`bench-compare.ps1`, 2026-12-04: Core Ultra 7 268V (Arc 140V), driver 32.0.101.9028, Dell Optimizer "Ultra
+Performance", on AC. Upstream ee46715 vs this fork ef44c32 (rebased onto ee46715), `llama-bench` defaults,
 3 alternating rounds (2 at depth 16384), median t/s:
 
 | model | pp512 upstream | pp512 fork | tg128 upstream | tg128 fork |
