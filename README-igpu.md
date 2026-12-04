@@ -83,24 +83,24 @@ re-measured.
 
 ### Lunar Lake: upstream vs this fork
 
-`bench-compare.ps1`, 2026-12-02: Core Ultra 7 268V (Arc 140V), driver 32.0.101.9028, Windows power mode best
-performance, on AC. Upstream 441d045 vs this fork 10dc17a (rebased onto 441d045), `llama-bench` defaults,
+`bench-compare.ps1`, 2026-12-04: Core Ultra 7 268V (Arc 140V), driver 32.0.101.9028, Windows power mode best
+performance, on AC. Upstream ee46715 vs this fork ef44c32 (rebased onto ee46715), `llama-bench` defaults,
 3 alternating rounds (2 at depth 16384), median t/s:
 
 | model | pp512 upstream | pp512 fork | tg128 upstream | tg128 fork |
 |---|---|---|---|---|
-| Qwen3.6-35B-A3B UD-IQ2_XXS | 650.8 | 654.4 (1.01x) | 27.0 | 36.4 (1.35x) |
-| Qwen3.6-35B-A3B UD-IQ3_S | 638.6 | 640.9 (1.00x) | 25.6 | 33.3 (1.30x) |
-| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 862.3 | 863.1 (1.00x) | 41.4 | 46.6 (1.12x) |
-| Gemma-4 26B-A4B UD-IQ4_NL | 828.6 | 830.5 (1.00x) | 21.7 | 24.6 (1.13x) |
-| gpt-oss-20b UD-Q4_K_XL | 987.3 | 984.8 (1.00x) | 31.6 | 33.1 (1.05x) |
-| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 172.7 | 460.5 (2.67x) | 19.2 | 27.4 (1.43x) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 667.2 | 670.5 (1.00x) | 30.7 | 36.2 (1.18x) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 641.9 | 652.2 (1.02x) | 28.2 | 32.2 (1.14x) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 856.2 | 857.9 (1.00x) | 41.3 | 46.1 (1.12x) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 801.8 | 820.9 (1.02x) | 21.8 | 24.5 (1.12x) |
+| gpt-oss-20b UD-Q4_K_XL | 974.9 | 983.3 (1.01x) | 31.3 | 32.8 (1.05x) |
+| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 175.3 | 486.0 (2.77x) | 21.5 | 27.1 (1.26x) |
 
-The fork numbers match the run before (2026-11-28, fork bb9189c on upstream 15fcfc7) within noise: tg128 36.0 / 32.3 /
-46.9 / 24.0 / 33.0 then, 36.4 / 33.3 / 46.6 / 24.6 / 33.1 now. At depth 16384 pp512 went from 446.2 to 460.5 (prefill
-QK split) and tg128 from 28.2 to 27.4 (2 rounds each; the phase 2 shape costs Qwen3.6 about 0.8%, the rest is noise).
-Gemma-4 runs on the GPU in upstream again: upstream #29791 applies the weight scales on Vulkan (4c73444 had sent its
-MoE down experts to the CPU: pp512 216.4, tg128 17.5).
+Against the run before (2026-12-02, upstream 441d045 vs fork 10dc17a): upstream tg128 of the IQ models went up,
+IQ2_XXS 27.0 -> 30.7 and IQ3_S 25.6 -> 28.2 (upstream #32915 reads the IQ grid tables from a storage buffer instead of
+a shared memory copy), and at depth 16384 19.2 -> 21.5. The fork's numbers stay within noise (tg128 36.4 / 33.3 /
+46.6 / 24.6 / 33.1 then, 36.2 / 32.2 / 46.1 / 24.5 / 32.8 now; depth 16384 pp512 460.5 -> 486.0, tg128 27.4 -> 27.1),
+so the fork's lead on IQ token generation shrinks from 1.35x / 1.30x to 1.18x / 1.14x.
 
 On Lunar Lake prefill at short context runs on the same FP16 XMX matmuls as upstream; the fork's gains are token
 generation and long context with a quantized KV cache. Note: the older Lunar Lake tables below that name
