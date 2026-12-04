@@ -54,25 +54,26 @@ Optimizer mode is not visible there (WMI and the registry show "Balanced" while 
 
 ### Meteor Lake: upstream vs this fork
 
-`bench-compare.ps1`, 2026-12-02 (evening run): Core Ultra 5 135H, driver 32.0.101.9028, Dell Optimizer "Ultra
-Performance", on AC. Upstream 441d045 vs this fork 10dc17a (rebased onto 441d045), `llama-bench` defaults,
+`bench-compare.ps1`, 2026-12-04 (evening): Core Ultra 5 135H, driver 32.0.101.9028, Windows power mode best
+performance, on AC. Upstream ee46715 vs this fork d961411 (rebased onto ee46715), `llama-bench` defaults,
 3 alternating rounds (2 at depth 16384), median t/s:
 
 | model | pp512 upstream | pp512 fork | tg128 upstream | tg128 fork |
 |---|---|---|---|---|
-| Qwen3.6-35B-A3B UD-IQ2_XXS | 72.8 | 233.1 (3.20x) | 16.3 | 24.9 (1.53x) |
-| Qwen3.6-35B-A3B UD-IQ3_S | 79.4 | 212.5 (2.68x) | 15.7 | 20.0 (1.28x) |
-| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 35.7 | 72.8 (2.04x) | 19.6 | 32.4 (1.66x) |
-| Gemma-4 26B-A4B UD-IQ4_NL | 84.4 | 191.0 (2.26x) | 14.9 | 16.4 (1.10x) |
-| gpt-oss-20b UD-Q4_K_XL | 306.1 | 344.2 (1.12x) | 21.3 | 22.7 (1.07x) |
-| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 50.6 | 111.9 (2.21x) | 12.7 | 17.5 (1.38x) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 75.2 | 243.1 (3.23x) | 20.2 | 24.8 (1.23x) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 80.8 | 217.3 (2.69x) | 18.5 | 21.3 (1.15x) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 34.5 | 71.6 (2.08x) | 19.4 | 31.8 (1.64x) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 89.1 | 190.5 (2.14x) | 15.1 | 16.0 (1.06x) |
+| gpt-oss-20b UD-Q4_K_XL | 301.4 | 323.9 (1.07x) | 20.2 | 22.4 (1.11x) |
+| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 49.6 | 112.4 (2.27x) | 13.2 | 17.4 (1.32x) |
 
-The ratios are close to the run before the rebase (2026-11-22, upstream 8d60873 vs fork 9db50c9: 3.36x / 2.69x /
-2.11x / 2.16x / 1.09x for pp512, 1.58x / 1.30x / 1.68x / 1.10x / 1.05x for tg128). A run at noon the same day was
-5-20% slower for both builds (heat), with the same ratios. A run against upstream 94be107 (20 commits after 441d045)
-gave upstream Qwen3.6 tg128 17.5 (IQ3_S) and 17.9 (IQ2_XXS), about 10% more than 441d045 in the evening run; the fork
-was unchanged (19.8 / 24.0). Upstream #32915 (IQ1/IQ2/IQ3 grid tables in a storage buffer) is the likely cause; it
-comes into the fork with the next rebase.
+Two fork rounds were outliers (gpt-oss pp512 223, Qwen3-Coder pp512 61); the medians leave them out. Against the
+run before (2026-12-02 evening, upstream 441d045 vs fork 10dc17a, Dell Optimizer "Ultra Performance"): upstream
+tg128 of the IQ models went up, IQ2_XXS 16.3 -> 20.2 and IQ3_S 15.7 -> 18.5 (upstream #32915, IQ grid tables in a
+storage buffer). The fork stays within noise (tg128 24.9 / 20.0 / 32.4 / 16.4 / 22.7 then, 24.8 / 21.3 / 31.8 /
+16.0 / 22.4 now; depth 16384 111.9 / 17.5 then, 112.4 / 17.4 now), so the fork's lead on IQ token generation
+shrinks from 1.53x / 1.28x to 1.23x / 1.15x. Prefill, Q2_K and long context keep their ratios. Meteor Lake runs vary
+5-20% with heat; the ratios hold better than the absolute numbers.
 
 The fork's prefill numbers are higher than in the older tables below (Qwen3.6 UD-IQ3_S pp512 about 210 now, 123-145
 then; at depth 16384 with a q8_0 cache 69 then, 110 now). It is not the rebase (the release before it, 4ea9498, also
