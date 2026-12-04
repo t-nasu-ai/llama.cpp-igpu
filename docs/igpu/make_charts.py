@@ -83,7 +83,7 @@ def save(fig, name, note):
 
 
 # ---------------- Meteor Lake ----------------
-# bench-compare.ps1, 2026-12-02 (evening run): Core Ultra 5 135H, driver 32.0.101.9028, upstream 441d045 vs fork 10dc17a,
+# bench-compare.ps1, 2026-12-04 (evening): Core Ultra 5 135H, driver 32.0.101.9028, upstream ee46715 vs fork d961411,
 # 3 alternating rounds at depth 0 (2 at depth 16384), medians.
 MTL_MODELS = ["Qwen3.6-35B-A3B UD-IQ2_XXS", "Qwen3.6-35B-A3B UD-IQ3_S", "Qwen3-Coder-30B-A3B UD-Q2_K_XL",
               "Gemma-4 26B-A4B UD-IQ4_NL", "gpt-oss-20b UD-Q4_K_XL"]
@@ -92,23 +92,23 @@ fig, axs = plt.subplots(3, 1, figsize=(8.2, 11.2), facecolor=SURFACE,
 panel(axs[0], "Prefill",
       "pp512, llama-bench defaults · 3 alternating rounds, median",
       MTL_MODELS,
-      [("upstream 441d045", BASE, [72.8, 79.4, 35.7, 84.4, 306.1]),
-       ("this fork 10dc17a", FORK, [233.1, 212.5, 72.8, 191.0, 344.2])])
+      [("upstream ee46715", BASE, [75.2, 80.8, 34.5, 89.1, 301.4]),
+       ("this fork d961411", FORK, [243.1, 217.3, 71.6, 190.5, 323.9])])
 panel(axs[1], "Token generation",
       "tg128, llama-bench defaults · 3 alternating rounds, median",
       MTL_MODELS,
-      [("upstream 441d045", BASE, [16.3, 15.7, 19.6, 14.9, 21.3]),
-       ("this fork 10dc17a", FORK, [24.9, 20.0, 32.4, 16.4, 22.7])])
+      [("upstream ee46715", BASE, [20.2, 18.5, 19.4, 15.1, 20.2]),
+       ("this fork d961411", FORK, [24.8, 21.3, 31.8, 16.0, 22.4])])
 panel(axs[2], "Long context: 16k tokens in the KV cache",
       "Qwen3.6-35B-A3B UD-IQ3_S, -d 16384 -fa 1 -ctk q8_0 -ctv q8_0 · 2 alternating rounds",
       ["pp512", "tg128"],
-      [("upstream 441d045", BASE, [50.6, 12.7]),
-       ("this fork 10dc17a", FORK, [111.9, 17.5])])
+      [("upstream ee46715", BASE, [49.6, 13.2]),
+       ("this fork d961411", FORK, [112.4, 17.4])])
 fig.suptitle("Meteor Lake (Core Ultra 5 135H, Arc Xe-LPG iGPU) · llama.cpp-igpu", x=0.01, ha="left",
              fontsize=14, fontweight="bold", y=0.985)
 fig.subplots_adjust(left=0.34, right=0.97, top=0.885, bottom=0.075)
 save(fig, "igpu-meteor-lake.png",
-     "Windows, Vulkan, -ngl 99, driver 32.0.101.9028, Dell Optimizer Ultra Performance, on AC. All numbers from one session (2026-12-02).\n"
+     "Windows, Vulkan, -ngl 99, driver 32.0.101.9028, Windows power mode best performance, on AC. One session (2026-12-04).\n"
      "Run-to-run noise is 5-10%. Details: README-igpu.md")
 
 # ---------------- Lunar Lake ----------------
