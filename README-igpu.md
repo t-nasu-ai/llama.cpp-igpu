@@ -406,6 +406,32 @@ Tried, not changed:
 Gemma-4 at d16384 with the new row split, pp512 / tg32: `-fa 0` f16 113.0 / 12.09, `-fa 1` f16 77.0 / 12.58,
 `-fa 1` q8_0 65.5 / 11.72. Token generation is now on par with `-fa 0`, prefill is not, so `-fa 0` stays the advice.
 
+### Flash attention vs `-fa 0` on Meteor Lake: per-call times and what was tried
+
+`mtl-fa-probe.ps1` with a test patch (not committed), 73b37d9, Meteor Lake. `test-backend-ops perf`, model shapes
+(2 KV heads x 8 for head size 256 / 512, 8 x 8 with sinks for 64), fastest of 2 rounds:
+
+| head size | KV | 1 token f16/f16 | 1 token q8_0/q8_0 | 512 rows f16/f16 | 512 rows q8_0/q8_0 |
+|---|---|---|---|---|---|
+| 64 | 16384 | 693 us, 48 GB/s | 1,262 us, 14 GB/s | 278 ms, 0.49 TFLOPS | 350 ms, 0.39 TFLOPS |
+| 256 | 16384 | 785 us, 43 GB/s | 766 us, 23 GB/s | 231 ms, 0.59 TFLOPS | 224 ms, 0.61 TFLOPS |
+| 512 | 16384 | 1,637 us, 41 GB/s | 4,237 us, 8 GB/s | 698 ms, 0.39 TFLOPS | 994 ms, 0.28 TFLOPS |
+
+The KQ product alone as one matmul (`MUL_MAT`, m = KV, n = 512, k = head size, 2 x 8 heads) runs at 1.5-1.6 TFLOPS
+with f16 K, also with the row stride of the cache view. The flash attention shader reaches 0.3-0.6 TFLOPS in prefill;
+that is why `-fa 0` is faster on this GPU, and closing the gap needs a new prefill kernel (not planned).
+
+Tried, not changed:
+- KQ from a q8_0 K cache through the integer dot product matmul (MMQ, DP4a): contiguous q8_0 K runs at 1.18-1.32
+  TFLOPS, about 20% slower than the f16 matmul. The reduction is only one head long (256 / 512), too short for the
+  integer path to pay off.
+- Converting a q8_0 K/V cache to f16 before prefill flash attention (as other GPUs do; upstream keeps Intel Xe1 out,
+  PR 25494). llama-bench d8192 pp512, 3 alternating rounds: Gemma-4 26B-A4B q8_0 94.1 -> 106.0 (f16 108.5,
+  `-fa 0` 148.7), Qwen3.6-35B-A3B 142.4 -> 144.4 (f16 141.4, `-fa 0` 172.6). The isolated op was 0.94-1.13x.
+  It only reaches the f16 cache, not `-fa 0`.
+- The q8_0 decode at head size 512 reads 8 GB/s against 41 GB/s with f16 (K and V both slow). Gemma-4 tg32 at d8192
+  costs 5% with a q8_0 cache (14.02 -> 13.29); not worked on.
+
 ### Token generation: host time and small ops (Lunar Lake)
 
 Qwen3.6 UD-IQ3_S tg takes about 30 ms per token, the sum of the ops in `GGML_VK_PERF_LOGGER_CONCURRENT=1` about
@@ -831,6 +857,18 @@ measuring a baseline.
   --spec-draft-n-max 7 --spec-draft-p-min 0.6` and Prism's sampling, `--temp 1.0 --top-k 20 --top-p 0.95`, plus
   `--presence-penalty 1.0`. Lunar Lake 21.9 t/s against 11.7 without MTP (see "Ternary Q2_0 on Lunar Lake").
   The f16 cache is about 64 KB per token (16 attention layers), 2 GB at 32k context.
+- `-fa 0` with a quantized K cache (`-ctk q8_0`): avoid on Vulkan. The KQ matmul then reads a strided quantized K
+  view, which the Vulkan backend does not support, so it runs on the CPU. Meteor Lake d8192: Gemma-4 26B-A4B tg32
+  14.5 -> 8.4 t/s, Qwen3.6-35B-A3B 19.2 -> 12.9 t/s. With `-fa 0` keep the f16 cache.
+- Qwen4 (`qwen4exp`, per-layer n-gram embeddings): load with `-lm none -lzm on`, not `-lm mmap`. On an iGPU the
+  Vulkan backend reports no mmap support (`mmap_support = !is_integrated_gpu`): the weights are copied into Vulkan
+  buffers anyway, so mmap only doubles the memory. `-lzm on` reads the per-layer embedding table on demand from the
+  file and works without mmap; it has to be given explicitly, because the default `auto` turns lazy reading off on
+  an iGPU. `-ot per_layer_token_embd=CPU` is not needed: lazy tensors get their buffer type before the `-ot`
+  overrides are applied. The log shows `tensor per_layer_token_embd (size = ... MiB) lazy read enabled`. Not measured:
+  `-lzm off` (the whole table in RAM, no random reads from the SSD during generation) against `-lzm on`.
+  Lunar Lake, Qwen4-35B-A3B UD-IQ3_S (27.75 GiB): pp512 421 / 435 t/s, tg128 17.8 / 18.7 t/s (`-fa 0` / `-fa 1`);
+  perplexity on this README (8 x 512) 4.950 / 4.935.
 
 ## Correctness
 
@@ -946,6 +984,8 @@ Gemma 4 it model this way; use Qwen or Bonsai for KLD checks, or a greedy output
   their table, instead of five buffers of their own. Lunar Lake, `bench-compare.ps1`, 3 alternating rounds, fork
   before (09ffbd4) vs after (401e68f): Qwen3.6-35B-A3B UD-IQ3_S pp512 614 -> 653 (1.06x), pp512 at depth 16384
   456 -> 487 (1.07x), all tg128 and the other models within 3%.
+- Cherry-picked from upstream on top of ee46715 (2026-12-05): Qwen4 support (#33626) and the MSVC build fix for
+  `tests/test-jinja.cpp` (#33587). Neither touches the Vulkan backend; the next rebase drops them.
 - Meteor Lake: IQ2_XS / IQ3_XXS MMVQ not measured (off by default there, `GGML_VK_FORCE_MMVQ=1`). IQ2_XXS is on:
   Qwen3.6-35B-A3B UD-IQ2_XXS tg128 18.55 (fp16 for IQ2_XXS) vs 19.70 t/s (MMVQ forced), 4 alternating rounds, f32e39e.
 - Lunar Lake: the phase 2 shape of the flash attention decode costs Qwen3.6-35B-A3B about 0.8% at depth 12288
