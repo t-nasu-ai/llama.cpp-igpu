@@ -27,7 +27,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Qwen3.5/3.6 prefill, Xe2 | that variant loads k/q/g/beta of 8 tokens per shared memory block, so the workgroup waits once per 8 tokens instead of every token; calls with more than 1024 tokens keep 1 token per block (slower with 8). `GGML_VK_GDN_TB=N` sets the block size | measured on Lunar Lake |
 | Token generation, IQ2_S / IQ3_S / IQ4_NL | integer dot mat-vec (MMVQ) shaders, incl. MoE (`mul_mat_vec_id`) | measured on Lunar Lake |
 | Token generation, IQ2_XXS / IQ2_XS / IQ3_XXS | integer dot mat-vec (MMVQ) shaders, incl. MoE; grid from the storage buffer like IQ2_S / IQ3_S | measured on Lunar Lake |
-| Token generation, Xe2 + Windows driver | MMVQ for every type that has it (upstream: Q2_K/Q3_K/Q6_K only), tuned rows per workgroup (Q6_K: 4); dense Q3_K with one subgroup and 2 rows instead of the large workgroup (Gemma-4 31B tg +2.7%), dense IQ3_S / IQ3_XXS 4 rows instead of 8 (Qwen3.8-27B tg +2.1%); dense Q8_0 with the large workgroup and 4 rows, IQ3_S MoE 4 rows instead of 16 (Gemma-4 26B-A4B tg +5%) | measured on Lunar Lake |
+| Token generation, Xe2 + Windows driver | MMVQ for every type that has it (upstream: Q2_K/Q3_K/Q6_K only), tuned rows per workgroup (Q6_K: 4); dense Q3_K with one subgroup and 2 rows instead of the large workgroup (Gemma-4 31B tg +2.7%), dense IQ3_S / IQ3_XXS 4 rows instead of 8 (Qwen3.8-27B tg +2.1%); IQ3_S MoE 4 rows instead of 16 (Gemma-4 26B-A4B tg +3%, Qwen4-35B-A3B UD-IQ3_S +1.5%) | measured on Lunar Lake |
 | Token generation, IQ2_S / IQ3_S | MMVQ reads the grid tables from a small storage buffer instead of copying them into shared memory in every workgroup (token generation launches many small workgroups); `GGML_VK_MMVQ_IQ_SHMEM=1` selects the shared memory copy, kept bit-packed (IQ2_S 8 KiB -> 2 KiB, IQ3_S 2 KiB -> 1 KiB) | measured on Lunar Lake |
 | Token generation, Qwen3.5/3.6 and other delta-net models | when a ubatch reads its single recurrent state from the cell it writes back to (one sequence), use a view of that cell instead of gathering a copy with `GET_ROWS` (graph change, all backends) | measured on Lunar Lake |
 | Token generation, Xe-LPG iGPU + Windows driver | MMVQ per type: Q2_K, Q3_K, Q4_K, Q5_K, IQ2_XXS, IQ2_S, IQ4_XS, IQ3_S for k < 2048, MXFP4 MoE, dense Q8_0 and dense Q6_K (4 rows) with the large workgroup; fp16 for the rest (upstream: fp16 for every type) | measured on Meteor Lake |
@@ -227,20 +227,23 @@ move where expected.
 | IQ2_S / IQ2_XXS MoE: 4 rows per workgroup (was 16) | Qwen3.6-35B-A3B UD-IQ3_XXS | 31.62 t/s (31.5-31.7) | 32.71 t/s (32.6-32.9) | IQ2_S gate/up 60 -> 50 us per call; 3 alternating runs each, set with `GGML_VK_MMVQ_ID_ROWS` |
 | IQ2_S / IQ2_XXS MoE: 4 rows per workgroup (was 16) | Qwen3.6-35B-A3B UD-IQ3_S | 32.03 t/s (32.0-32.1) | 32.86 t/s (32.8-32.9) | same; measured with all IQ2/IQ3 types at 4 rows |
 | IQ2_S / IQ2_XXS MoE: 4 rows per workgroup (was 16) | Qwen3.6-35B-A3B UD-IQ2_XXS | 36.21 t/s (35.9-36.6) | 37.05 t/s (36.9-37.2) | IQ2_XXS gate/up 50 -> 40 us per call; measured with all IQ2/IQ3 types at 4 rows |
-| Q8_0 dense: large workgroup, 4 rows (was one subgroup, 2 rows) | Gemma-4 26B-A4B UD-IQ4_NL | 23.29 t/s (23.0-24.1) | 24.00 t/s (22.9-24.6) | projections (k=2816) 32-36 -> 20-23 us per call; 4 alternating rounds, set with `GGML_VK_MMVQ_ROWS` / `GGML_VK_MMVQ_WG` |
-| IQ3_S MoE: 4 rows per workgroup (was 16, lanes stay 8) | Gemma-4 26B-A4B UD-IQ4_NL | 23.29 t/s (23.0-24.1) | 24.09 t/s (23.7-24.8) | gate_up (1408 x 2816) 180 -> 157 us, down (2048 x 512) 48 -> 41 us per call |
-| both of the above | Gemma-4 26B-A4B UD-IQ4_NL | 23.29 t/s (23.0-24.1) | 24.50 t/s (23.8-24.7) | faster than the default in every round (+0.3 to +1.7 t/s) |
-| IQ3_S MoE: 4 rows | Qwen3.6-35B-A3B UD-IQ3_S | 31.89 t/s | 32.01 t/s | only the k=512 down is IQ3_S here (under 1% of a token) |
+| IQ3_S MoE: 4 rows per workgroup (was 16, lanes stay 8) | Gemma-4 26B-A4B UD-IQ4_NL | 23.29 t/s (23.0-24.1) | 24.09 t/s (23.7-24.8) | gate_up (1408 x 2816) 206 -> 176 us per call in the model; 4 alternating rounds, set with `GGML_VK_MMVQ_ID_ROWS` |
+| IQ3_S MoE: 4 rows | Qwen4-35B-A3B UD-IQ3_S | 23.94 t/s (23.8-24.0) | 24.31 t/s (24.2-24.4) | gate_up (512 x 2048) 64 -> 56 us per call; 3 alternating rounds |
+| IQ3_S MoE: 4 rows | Qwen3.6-35B-A3B UD-IQ3_S | 33.05 t/s (32.7-33.2) | 32.77 t/s (32.5-33.0) | only the down (2048 x 512) is IQ3_S here, 60 -> 63 us per call; about -1% in two sessions |
 
 The absolute numbers in this table are lower than the alternating runs above because they were taken in
 other sessions; compare within a row only.
 
 MMVQ shape sweep (December 2026, Arc 140V, driver 32.0.101.9028): rows 1-16 with one subgroup, the large workgroup
 with 1-8 rows and the lane split with 2/4/8 lanes, each applied to every type, on the one-token shapes of Gemma-4,
-Qwen3.6 (IQ3_S, IQ2_XXS), Qwen3-Coder and gpt-oss. Besides the two changes above, the sweep also pointed to IQ2_S /
-IQ2_XXS MoE at 2 rows, Q2_K MoE at 2 rows and dense Q5_0 with the large workgroup. None of these was faster in tg128
-(0.99-1.015x, 4 alternating rounds), so they were not changed. The dense Q4_K / Q5_K / Q6_K defaults (large workgroup,
-4 rows) were already the best or within noise.
+Qwen3.6 (IQ3_S, IQ2_XXS), Qwen3-Coder and gpt-oss. Only IQ3_S MoE at 4 rows held up in the models. test-backend-ops
+runs each shape on the same weights again and again, so a dense matrix of a few MB stays in the GPU cache and the
+sweep over-rates shapes that do not wait well on memory. Dense Q8_0 with the large workgroup and 4 rows looked 35-40%
+faster there (Gemma-4 2048 x 2816: 32 -> 20 us), but in the model both took 66 us per call, and small k got slower
+(Qwen4-35B-A3B k=256 38 -> 57 us, k=512 19 -> 25 us; tg128 Qwen4 UD-IQ4_NL 22.14 -> 21.53 t/s). It was the default for
+one commit (91980a7) and is undone. IQ2_S / IQ2_XXS MoE at 2 rows, Q2_K MoE at 2 rows and dense Q5_0 with the large
+workgroup were not faster in tg128 either (0.99-1.015x). Check a sweep result with `GGML_VK_PERF_LOGGER=1` in the
+model before changing a default.
 
 Other models on the current build, for reference: GLM-4.7-Flash UD-Q3_K_XL 25.3-25.7 t/s,
 LFM2 MoE 24B-A2B Q4_K_S 48.3 t/s.
