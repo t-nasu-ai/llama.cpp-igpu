@@ -2298,8 +2298,13 @@ static uint32_t ggml_vk_xe2_mmvq_rows(ggml_type t, bool id) {
         case GGML_TYPE_IQ2_XS: return id ? 16 : 0;
         // Dense: 4 rows instead of 8 (the multi-column variants already use 4). Qwen3.8-27B UD-Q3_K_XL (k=5120/17408),
         // ms per token at 8 / 4 / 2 / 1 rows: IQ3_S 48.8 / 45.6 / 46.9 / 50.8, IQ3_XXS 12.8 / 12.3 / 12.6 / 14.9, tg64 6.28 -> 6.41
-        case GGML_TYPE_IQ3_XXS:
-        case GGML_TYPE_IQ3_S: return id ? 16 : 4;
+        case GGML_TYPE_IQ3_XXS: return id ? 16 : 4;
+        // IQ3_S MoE: 4 rows (lanes 8, see mmvq_lanes). us per call at 16 / 4 rows: 1408 x 2816 180 -> 157,
+        // 2048 x 512 48 -> 41. tg128 Gemma-4 26B-A4B UD-IQ4_NL 23.29 -> 24.09 t/s (4 rounds), Qwen3.6-35B-A3B UD-IQ3_S unchanged
+        case GGML_TYPE_IQ3_S: return 4;
+        // Q8_0 dense: 4 rows with the large workgroup (see mmvq_large_wg), MoE keeps the default.
+        // Gemma-4 26B-A4B projections (k=2816) 32-36 -> 20-23 us per call, tg128 23.29 -> 24.00 t/s (4 rounds)
+        case GGML_TYPE_Q8_0: return id ? 0 : 4;
         // IQ4_NL MoE: 4 rows with 8 lanes per row (see mmvq_lanes), Gemma-4 26B-A4B down (m=2816, k=704)
         case GGML_TYPE_IQ4_NL: return id ? 4 : 0;
         default:             return 0;
@@ -2327,6 +2332,7 @@ static bool ggml_vk_xe2_mmvq_large_wg(ggml_type t, bool id) {
     }
     // Q3_K dense is faster with one subgroup (2 rows); Q4_K / Q5_K with one subgroup were 1-4% slower
     switch (t) {
+        case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
