@@ -985,7 +985,15 @@ Gemma 4 it model this way; use Qwen or Bonsai for KLD checks, or a greedy output
   before (09ffbd4) vs after (401e68f): Qwen3.6-35B-A3B UD-IQ3_S pp512 614 -> 653 (1.06x), pp512 at depth 16384
   456 -> 487 (1.07x), all tg128 and the other models within 3%.
 - Cherry-picked from upstream on top of ee46715 (2026-12-05): Qwen4 support (#33626) and the MSVC build fix for
-  `tests/test-jinja.cpp` (#33587). Neither touches the Vulkan backend; the next rebase drops them.
+  `tests/test-jinja.cpp` (#33587). Both came back with the next rebase.
+- After the rebase onto upstream 4066b9d (2026-12-06): upstream #31022 unpacks the K-quant and i-quant blocks of a
+  row once and reuses them for every column of the MMVQ (hoisted `a_tile`). The fork's lane split passes its row
+  step through it. IQ4_NL and the fork's IQ2 / IQ3 MMVQ types have their own `mmvq_dot_product` without an `a_tile`
+  and stay on the per-column path (`MMVQ_INLINE_DOT`). `test-backend-ops` passes on Lunar Lake and Meteor Lake; a
+  wrong row step in the hoisted loop fails the q4_K tests on Lunar Lake (Meteor Lake runs the K-quant MMVQ with one
+  row per workgroup, where the row step is not used). `bench-compare.ps1`, fork before (530fdd3) vs after (c64773d),
+  3 alternating rounds: Lunar Lake 0.99-1.02x for all models (Qwen3-Coder UD-Q2_K_XL tg128 45.4 -> 45.8), Meteor
+  Lake 0.94-1.05x with the usual heat noise (Qwen3-Coder tg128 31.5 -> 31.7).
 - Meteor Lake: IQ2_XS / IQ3_XXS MMVQ not measured (off by default there, `GGML_VK_FORCE_MMVQ=1`). IQ2_XXS is on:
   Qwen3.6-35B-A3B UD-IQ2_XXS tg128 18.55 (fp16 for IQ2_XXS) vs 19.70 t/s (MMVQ forced), 4 alternating rounds, f32e39e.
 - Lunar Lake: the phase 2 shape of the flash attention decode costs Qwen3.6-35B-A3B about 0.8% at depth 12288
