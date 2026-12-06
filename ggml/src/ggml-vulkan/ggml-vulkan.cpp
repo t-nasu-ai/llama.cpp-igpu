@@ -2299,12 +2299,11 @@ static uint32_t ggml_vk_xe2_mmvq_rows(ggml_type t, bool id) {
         // Dense: 4 rows instead of 8 (the multi-column variants already use 4). Qwen3.8-27B UD-Q3_K_XL (k=5120/17408),
         // ms per token at 8 / 4 / 2 / 1 rows: IQ3_S 48.8 / 45.6 / 46.9 / 50.8, IQ3_XXS 12.8 / 12.3 / 12.6 / 14.9, tg64 6.28 -> 6.41
         case GGML_TYPE_IQ3_XXS: return id ? 16 : 4;
-        // IQ3_S MoE: 4 rows (lanes 8, see mmvq_lanes). us per call at 16 / 4 rows: 1408 x 2816 180 -> 157,
-        // 2048 x 512 48 -> 41. tg128 Gemma-4 26B-A4B UD-IQ4_NL 23.29 -> 24.09 t/s (4 rounds), Qwen3.6-35B-A3B UD-IQ3_S unchanged
+        // IQ3_S MoE: 4 rows (lanes 8, see mmvq_lanes). us per call in the model at 16 / 4 rows: Gemma-4 26B-A4B
+        // gate_up (1408 x 2816) 206 -> 176, Qwen4-35B-A3B gate_up (512 x 2048) 64 -> 56. tg128 Gemma-4 26B-A4B UD-IQ4_NL
+        // 23.29 -> 24.09 t/s, Qwen4-35B-A3B UD-IQ3_S 23.94 -> 24.31 t/s. The down (2048 x 512) is a bit slower (60 -> 63 us),
+        // Qwen3.6-35B-A3B UD-IQ3_S (IQ3_S only there) about -1%
         case GGML_TYPE_IQ3_S: return 4;
-        // Q8_0 dense: 4 rows with the large workgroup (see mmvq_large_wg), MoE keeps the default.
-        // Gemma-4 26B-A4B projections (k=2816) 32-36 -> 20-23 us per call, tg128 23.29 -> 24.00 t/s (4 rounds)
-        case GGML_TYPE_Q8_0: return id ? 0 : 4;
         // IQ4_NL MoE: 4 rows with 8 lanes per row (see mmvq_lanes), Gemma-4 26B-A4B down (m=2816, k=704)
         case GGML_TYPE_IQ4_NL: return id ? 4 : 0;
         default:             return 0;
@@ -2330,9 +2329,11 @@ static bool ggml_vk_xe2_mmvq_large_wg(ggml_type t, bool id) {
     if (id) {
         return false;   // MoE experts: a single subgroup with more rows wins
     }
-    // Q3_K dense is faster with one subgroup (2 rows); Q4_K / Q5_K with one subgroup were 1-4% slower
+    // Q3_K dense is faster with one subgroup (2 rows); Q4_K / Q5_K with one subgroup were 1-4% slower.
+    // Q8_0 dense stays on one subgroup with 2 rows: the large workgroup with 4 rows was faster in test-backend-ops
+    // (weights in cache), but not in the model (Gemma-4 26B-A4B k=2816 66 us either way) and slower for small k
+    // (Qwen4-35B-A3B k=256 38 -> 57 us, k=512 19 -> 25 us per call).
     switch (t) {
-        case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q2_K:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
