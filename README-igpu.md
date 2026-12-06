@@ -460,6 +460,26 @@ tg128, median of 3 alternating rounds, ratio to the default:
 Submit batching stays as upstream: fewer submits save about 0.8 ms per token for Qwen3.6 in the host timings, but
 1% in t/s is within the noise. Fewer ops (fusion) is what helps.
 
+Barriers and the Q8_1 quantize of MMVQ (`mmvq-q81-probe.ps1` with a test patch, not committed; 7436c47, Lunar Lake).
+A full barrier (`ggml_vk_sync_buffers`) between small dispatches costs about 1.4 us on the GPU (1000 dispatches of
+the quantize shader on 1024 floats: 0.28 us each without barriers, 1.68 us with one after each; 1.1 us on 65536
+floats). Before MMVQ, src1 is quantized to Q8_1 in its own dispatch followed by a full barrier; the barrier the
+callers may place before it never fired (the previous op's barrier already covers it). Per token, tg:
+
+| model | us per token | ops (< 10 us) | barriers | Q8_1 quantize dispatches | quantize + its barrier |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 30,992 | 1606 (1085) | 1113 | 241 | 1.3% (perf logger 2.1%) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 28,111 | 1606 (1085) | 1113 | 241 | 1.4% (2.3%) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 21,507 | 1014 (581) | 869 | 193 | 1.5% (2.1%) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 41,110 | 1054 (697) | 878 | 181 | 0.7% (1.0%) |
+| gpt-oss-20b UD-Q4_K_XL | 30,349 | 510 (317) | 437 | 97 | 0.5% (0.8%) |
+
+Quantizing in the producing op (RMS_NORM, ADD, ...) instead would only save this dispatch and its barrier, so at most
+1.5%: not done. All barriers and dispatches together (Qwen3.6: 1113 x 1.4 us + 1606 x 0.28 us, about 2 ms) are
+6-7% of a token; the low bandwidth of small mat-vecs is mostly in the kernels, not in the barriers between them.
+Barriers per token by the op that placed them, Qwen3.6: quantize 241, MUL_MAT 189, RMS_NORM 120, ADD 81, SIGMOID 80,
+MUL_MAT_ID 80; Gemma-4: RMS_NORM 236, quantize 181, MUL_MAT 122.
+
 ### Ternary Q2_0 on Lunar Lake (Ternary Bonsai 2.5 27B)
 
 Ternary-Bonsai-2.5-27B-Q2_0 (`qwen35` 27B, dense, 7.14 GiB, weights with a folded Prism Hadamard rotation; needs
