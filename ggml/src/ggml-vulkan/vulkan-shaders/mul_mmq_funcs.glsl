@@ -242,6 +242,16 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
 
     return ACC_TYPE(float(q_sum) * float(cache_a[ib_a].dm) * float(cache_b.ds.x));
 }
+
+// Split form for MMQ_IL in mul_mmq.comp: the integer sum and the scale math are done in separate loops
+#define MMQ_IL_SUPPORTED
+ACC_TYPE mmq_il_finish(const uint ib_a, int32_t q_sum) {
+    if (MMQ_SUDOT) {
+        q_sum -= 128 * (cache_b_qsum[0] + cache_b_qsum[1]);
+    }
+
+    return ACC_TYPE(float(q_sum) * float(cache_a[ib_a].dm) * float(cache_b.ds.x));
+}
 #endif
 
 #if defined(DATA_A_MXFP4)
