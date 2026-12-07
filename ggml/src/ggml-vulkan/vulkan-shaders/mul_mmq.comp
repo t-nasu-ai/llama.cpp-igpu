@@ -85,6 +85,8 @@ layout (constant_id = 9) const uint TK = 1;  // Only needed for coopmat
 layout (constant_id = 10) const uint WARP = 32;
 // Use the mixed signedness dot product, for devices that accelerate only that one
 layout (constant_id = 11) const bool MMQ_SUDOT = false;
+// Interleave the DP4a chains of all rows of the register tile (types with MMQ_IL_SUPPORTED)
+layout (constant_id = 12) const bool MMQ_IL = false;
 
 #define BK 32
 
@@ -261,6 +263,25 @@ void main() {
                     const uint ib = k_step * BN + warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
                     block_b_to_registers(ib);
 
+#ifdef MMQ_IL_SUPPORTED
+                    if (MMQ_IL) {
+                        // the integer sums of all rows word by word, so WMITER * TM independent DP4a chains are
+                        // in flight, then the scale math of each row (same sums, same order as mmq_dot_product)
+                        int32_t isum[WMITER * TM];
+                        [[unroll]] for (uint r = 0; r < WMITER * TM; r++) {
+                            isum[r] = 0;
+                        }
+                        [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+                            [[unroll]] for (uint r = 0; r < WMITER * TM; r++) {
+                                isum[r] += mmq_dot(cache_a[r].qs[iqs], cache_b.qs[iqs]);
+                            }
+                        }
+                        [[unroll]] for (uint r = 0; r < WMITER * TM; r++) {
+                            sums[(wsic * TN + cc) * (WMITER * TM) + r] += mmq_il_finish(r, isum[r]);
+                        }
+                        continue;
+                    }
+#endif
                     [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
                         [[unroll]] for (uint cr = 0; cr < TM; cr++) {
                             const uint cache_a_idx = wsir * TM + cr;

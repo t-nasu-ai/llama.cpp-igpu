@@ -2009,6 +2009,22 @@ static bool ggml_vk_mmq_use_sudot(const vk_device& device) {
     return device->integer_dot_mixed && !device->integer_dot_signed;
 }
 
+// MMQ_IL in mul_mmq.comp: interleaved DP4a chains. Xe-LPG iGPU (Meteor Lake), dense Q8_0 only.
+// Without it the Q8_0 shader spills registers (2880 bytes scratch, Intel Windows driver), with it none.
+// Core Ultra 5 135H, pp512 Gemma-4 26B-A4B UD-IQ4_NL (Q8_0 dense layers) 152.3 -> 182.2 t/s, Q8_0 matmuls in
+// the model 1.1-1.2 -> 1.6-1.8 TOPS. Q4_K / Q5_K / Q6_K -4 to +10% per op, MUL_MAT_ID up to -11%: not used there.
+// GGML_VK_MMQ_IL=0 turns it off, =1 turns it on for dense Q8_0 on other devices.
+static bool ggml_vk_mmq_use_il(const vk_device& device, ggml_type type_a, bool mul_mat_id) {
+    if (type_a != GGML_TYPE_Q8_0 || mul_mat_id) {
+        return false;
+    }
+    static const char * env = getenv("GGML_VK_MMQ_IL");
+    if (env) {
+        return atoi(env) != 0;
+    }
+    return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma;
+}
+
 static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
 
     // FLOAT_TYPE in the shader is float16_t with fp16 support, otherwise float.
@@ -3553,10 +3569,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                  uint32_t rsgs = 0) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
             if (!tc.empty()) {
-                // constant_id 11 is MMQ_SUDOT
-                spec_fn_t mmq_spec = [&](const std::vector<uint32_t>& wt, bool) {
+                // constant_id 11 is MMQ_SUDOT, 12 is MMQ_IL
+                const bool il = ggml_vk_mmq_use_il(device, key.type_a, key.mul_mat_id);
+                spec_fn_t mmq_spec = [&, il](const std::vector<uint32_t>& wt, bool) {
                     std::vector<uint32_t> spec = wt;
                     spec.push_back(ggml_vk_mmq_use_sudot(device) ? 1u : 0u);
+                    spec.push_back(il ? 1u : 0u);
                     return spec;
                 };
                 create_mm_pipelines(key, tc, name, len, data, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs, false);

@@ -22,6 +22,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Prefill with flash attention, Xe-LPG iGPU | the generic flash attention shader uses other tiles per head size and shader: head size 256, integer dot version (quantized K, e.g. `-ctk q8_0`): 16 query rows and 256 threads instead of 8 and 128; head size 256, f16: 4 rows and d split 4; head size 512 (Gemma-4 global layers): 256 threads, and 4 rows for f16. `GGML_VK_XE1_FA_DEFAULT_TILE=1` restores the old shapes | measured on Meteor Lake |
 | Token generation with flash attention, Xe-LPG iGPU | the generic flash attention shader uses 256 threads per workgroup instead of 128 when it runs one token (also with GQA rows); head size 512 uses 512 threads and half the KV splits, and with 8 GQA rows row split 8 instead of 4 (row split 4 spilled registers). `GGML_VK_XE1_FA_DECODE_WG128=1` restores 128, `GGML_VK_XE1_FA_DECODE_RS4=1` row split 4 | measured on Meteor Lake |
 | Token generation with flash attention and a quantized K cache, Xe-LPG iGPU | head size 64 (gpt-oss: 8 query heads per KV head, tile of 4 rows) ran without GQA; a workgroup now takes 4 query heads of one KV head (GQA fold). f16 keeps GQA off (slower). `GGML_VK_XE1_FA_NO_GQA_FOLD=1` turns it off | measured on Meteor Lake |
+| Prefill, Xe-LPG iGPU, dense Q8_0 | the integer dot shader (`mul_mmq.comp`) sums all rows of the register tile word by word (independent DP4a chains side by side), then does each row's scale math (`MMQ_IL`); same sums, same order | measured on Meteor Lake |
 | Prefill, IQ1_S / IQ1_M | integer dot MMQ shaders (`8 * (grid + delta)` is an exact int8); UD-IQ2_XXS quants also contain many IQ1_S tensors | tests pass on Meteor Lake |
 | Qwen3.5/3.6 (Gated DeltaNet) | `gated_delta_net` variant that shares each token's k/q between 16 subgroups via shared memory (Intel only) | measured |
 | Qwen3.5/3.6 prefill, Xe2 | that variant loads k/q/g/beta of 8 tokens per shared memory block, so the workgroup waits once per 8 tokens instead of every token; calls with more than 1024 tokens keep 1 token per block (slower with 8). `GGML_VK_GDN_TB=N` sets the block size | measured on Lunar Lake |
@@ -149,6 +150,28 @@ Gemma-4 gain is not. As expected, few experts (full tiles) gain little.
 Skipping only the dot products gave about half of this (59.6 and 121.8 t/s at pp512). Forcing the smaller tile
 (32 columns instead of 64) instead was faster for Q2_K (pp512 52.5) but slower for every other model tested
 (Qwen3.6 IQ3_S / IQ2_XXS -20 to -34%, gpt-oss-20b -11%), and slower than column skipping with the 64-column tile.
+
+Dense Q8_0, interleaved DP4a chains (`MMQ_IL`). The Q8_0 integer dot matmul ran at 1.05-1.2 TOPS, below Q4_K
+(2.4-2.9). It spilled registers: the driver reports 2880 bytes of scratch memory for `matmul_q8_0_q8_1_1` and 0 for
+the Q4_K / Q6_K ones (seen on Lunar Lake with `GGML_VK_DISABLE_COOPMAT=1`, which runs the same shader with the same
+128 registers; `GGML_VK_PIPELINE_STATS=matmul`). Summing the rows of the register tile side by side instead of one row
+after the other removes the spill (scratch 0, 2815 -> 1407 instructions) and made it 1.3-1.6x faster in
+`test-backend-ops` on Meteor Lake (Lunar Lake DP4a path, 4096 x 512 x 14336: 22.9 -> 15.2 ms); Q4_K / Q5_K / Q6_K changed by -4 to +10% per op in the model (too small to show in pp512) and the MoE matmul (MUL_MAT_ID) lost up to
+11% in `test-backend-ops`, so it is on for dense Q8_0 only. Core Ultra 5 135H, driver 32.0.101.9028, `-fa 0 -ub 512 -r 2`,
+4 alternating rounds (median, all rounds in brackets):
+
+| Model | pp512 default | pp512 with IL (dense only) |
+|---|---|---|
+| Gemma-4 26B-A4B UD-IQ4_NL (Q8_0 dense layers) | 152.3 (149.7-158.4) | 182.2 (175.8-186.6), +19.7% |
+| Qwen3.6-35B-A3B UD-IQ3_S | 175.9 | 167.0 (one round 129.5; per-op times unchanged) |
+| gpt-oss-20b UD-Q4_K_XL | 251.9 | 242.7 (per-op times unchanged) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 69.9 | 69.8 |
+
+In the model (perf logger, one 512-token graph) the Gemma-4 Q8_0 matmuls went from 1.11-1.19 to 1.56-1.78 TOPS and
+the whole graph from 3,350 to 2,923 ms. Large GRF (256 registers) cannot be requested through Vulkan; `IGC_TotalGRFNum`
+in the environment or in the registry changed neither the compiled shaders nor the times on the Windows driver. Where pp512 time goes on this GPU (default settings, matmuls 88-97% of it):
+the MoE expert matmuls take 46% (Gemma-4), 53% (Qwen3.6), 68% (gpt-oss) and 89% (Qwen3-Coder) at 0.26-0.81 TOPS
+(MXFP4 1.67); all of them run on int8 MMQ (with `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` they are 1.5-6x slower).
 
 ### Prefill, Lunar Lake
 
@@ -839,6 +862,8 @@ All mat-vecs together, per token, from the profile run (before the "new" rows ab
 - `GGML_VK_WT_<NAME>="BLOCK,BM,BN,BK,WM,WN,WMITER,TM,TN,TK,WARP"`: matmul warptile, `NAME` one of `L M S`, `L_MMQ M_MMQ`,
   `L_INT M_INT`, `L_INT_K M_INT_K`, and for MoE `ID_L ID_M MMQID_L MMQID_M ID_INT_L ID_INT_M ID_INT_K_L ID_INT_K_M`.
   BM/BN must stay the same; invalid shapes are ignored with a warning. `GGML_VK_WT_PRINT=1` prints the tiles in use.
+- `GGML_VK_MMQ_IL=0` / `=1`: interleaved DP4a chains in the dense Q8_0 integer dot matmul off / on (default: on for
+  Xe-LPG iGPUs only)
 - `GGML_VK_SUBGROUP_OVERRIDE="matmul=16,!iq3_s_q8_1=8"`: subgroup size by pipeline name substring; `!` also replaces a
   size the backend already pins. Check results with `test-backend-ops` under the same setting.
 - `GGML_VK_XE_FA_NO_Q8_DECODE=1`: token generation with a q8_0 KV cache does not use the Intel flash attention decode kernels (old behavior)
