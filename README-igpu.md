@@ -886,6 +886,14 @@ measuring a baseline.
   per expert and better use of each matmul tile. Measured with Qwen3.6-35B-A3B UD-IQ3_S, pp2048 (5095e8b):
   Lunar Lake `-ub 512` 631, `-ub 1024` 711, `-ub 2048` 671 t/s; Meteor Lake 142, 155, 160 t/s.
   So `-b 2048 -ub 1024` on Lunar Lake, `-b 2048 -ub 2048` on Meteor Lake (Gemma-4 26B-A4B: `-ub 2048` measured earlier).
+- Dense 27B on Lunar Lake: keep `-ub 1024` or less. Qwen3.8-27B UD-Q3_K_XL pp2048, each run a new process, 4
+  alternating rounds (4e87f3b): `-ub 1024` 184.3-186.2, `-ub 2048` 154.0-157.5 t/s. Peak device memory 13.5 GiB at
+  `-ub 1024`, 14.9 GiB at `-ub 2048`, of the 16 GB the GPU may use. pp512 / pp1024 / pp4096 at `-ub 1024`: 215.8 /
+  209.1 / 201.3 t/s.
+- Lunar Lake, models near the 16 GB GPU limit: close other programs that use GPU memory (browser, IDE) before
+  benchmarks. With them open, some runs of the 27B had every matmul about 3x slower (3.1-4.4 instead of 9-11 TFLOPS)
+  while flash attention and the other ops kept their speed, pp2048 63.7 instead of 158 t/s; with 20 GB RAM free,
+  none of 10 runs was slow. Likely the driver moving buffers in and out of the GPU's share (not checked directly).
 - Meteor Lake, flash attention: off (`-fa 0`, f16 cache) is faster for Qwen3.6 and Gemma-4 at every depth measured;
   on for gpt-oss prefill. llama.cpp turns flash attention on by default, so pass `-fa 0` for the first two.
   `mtl-fa-depth.ps1`, build a6e6b61, one run each, t/s (fa0 f16 / fa1 f16 / fa1 q8_0):
