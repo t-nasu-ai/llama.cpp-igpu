@@ -23,6 +23,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Token generation with flash attention, Xe-LPG iGPU | the generic flash attention shader uses 256 threads per workgroup instead of 128 when it runs one token (also with GQA rows); head size 512 uses 512 threads and half the KV splits, and with 8 GQA rows row split 8 instead of 4 (row split 4 spilled registers). `GGML_VK_XE1_FA_DECODE_WG128=1` restores 128, `GGML_VK_XE1_FA_DECODE_RS4=1` row split 4 | measured on Meteor Lake |
 | Token generation with flash attention and a quantized K cache, Xe-LPG iGPU | head size 64 (gpt-oss: 8 query heads per KV head, tile of 4 rows) ran without GQA; a workgroup now takes 4 query heads of one KV head (GQA fold). f16 keeps GQA off (slower). `GGML_VK_XE1_FA_NO_GQA_FOLD=1` turns it off | measured on Meteor Lake |
 | Prefill, Xe-LPG iGPU, dense Q8_0 | the integer dot shader (`mul_mmq.comp`) sums all rows of the register tile word by word (independent DP4a chains side by side), then does each row's scale math (`MMQ_IL`); same sums, same order | measured on Meteor Lake |
+| Prefill, Xe-LPG iGPU, MoE K-quants and IQ1-IQ3 | the MoE integer dot matmul (MUL_MAT_ID) of these types runs with subgroup size 8 instead of 16, like the other MoE types; at 16 it spilled registers | measured on Meteor Lake |
 | Prefill, IQ1_S / IQ1_M | integer dot MMQ shaders (`8 * (grid + delta)` is an exact int8); UD-IQ2_XXS quants also contain many IQ1_S tensors | tests pass on Meteor Lake |
 | Qwen3.5/3.6 (Gated DeltaNet) | `gated_delta_net` variant that shares each token's k/q between 16 subgroups via shared memory (Intel only) | measured |
 | Qwen3.5/3.6 prefill, Xe2 | that variant loads k/q/g/beta of 8 tokens per shared memory block, so the workgroup waits once per 8 tokens instead of every token; calls with more than 1024 tokens keep 1 token per block (slower with 8). `GGML_VK_GDN_TB=N` sets the block size | measured on Lunar Lake |
@@ -172,6 +173,30 @@ the whole graph from 3,350 to 2,923 ms. Large GRF (256 registers) cannot be requ
 in the environment or in the registry changed neither the compiled shaders nor the times on the Windows driver. Where pp512 time goes on this GPU (default settings, matmuls 88-97% of it):
 the MoE expert matmuls take 46% (Gemma-4), 53% (Qwen3.6), 68% (gpt-oss) and 89% (Qwen3-Coder) at 0.26-0.81 TOPS
 (MXFP4 1.67); all of them run on int8 MMQ (with `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` they are 1.5-6x slower).
+
+MoE expert matmuls, subgroup size 8 (December 2026). With `-ub 2048` the matmuls are 72-92% of the prefill GPU time
+and the MoE ones (MUL_MAT_ID) 44-80% of it. Their integer dot pipelines for the K-quants and IQ1-IQ3 were pinned to
+subgroup size 16 and spilled 4.5-5.7 KB of registers each (`GGML_VK_PIPELINE_STATS`); the ones pinned to 8 (IQ4_NL,
+IQ4_XS, MXFP4, Q8_0) spilled 256-288 bytes and ran 3-6x faster. Moved to 8, the scratch is 384-864 bytes.
+Subgroup 32 doubled the spill and halved pp; BK_STEP 2 helped Q2_K / Q3_K only, and an if instead of the early
+break in the column loop did not change the spill. Core Ultra 5 135H, driver 32.0.101.9028:
+
+| MUL_MAT_ID, 128 experts / 8 used / 512 tokens (m=768, k=2048) | subgroup 16 | subgroup 8 |
+|---|---|---|
+| q2_K | 0.23 TOPS (5728 B scratch) | 0.94 TOPS (864 B) |
+| q3_K | 0.39 (4736 B) | 1.02 (384 B) |
+| q4_K | 0.54 (4576 B) | 1.49 (416 B) |
+
+| Model | pp512 before | pp512 subgroup 8 |
+|---|---|---|
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 71.6 (71.1-72.2) | 211.9 (195.8-212.5), 2.96x |
+| Gemma-4 26B-A4B UD-IQ4_NL (IQ3_S experts) | 153.7 (151.0-170.7) | 206.2 (178.7-208.7), 1.34x |
+| Qwen4-35B-A3B UD-IQ4_NL (Q4_K / Q5_K experts) | 140.7 (137.9-144.5) | 182.1 (170.0-183.0), 1.29x |
+| Qwen3.6-35B-A3B UD-IQ3_S | 175.3 (170.6-176.2) | 203.1 (166.2-210.3), 1.16x |
+| gpt-oss-20b UD-Q4_K_XL (MXFP4 experts, already 8) | 236.5 | 244.0 |
+
+`-ub 512 -fa 0 -r 2`, 3 alternating rounds, median (all rounds in brackets). test-backend-ops MUL_MAT_ID 1319/1319
+at subgroup 8.
 
 ### Prefill, Lunar Lake
 
@@ -862,6 +887,8 @@ All mat-vecs together, per token, from the profile run (before the "new" rows ab
 - `GGML_VK_WT_<NAME>="BLOCK,BM,BN,BK,WM,WN,WMITER,TM,TN,TK,WARP"`: matmul warptile, `NAME` one of `L M S`, `L_MMQ M_MMQ`,
   `L_INT M_INT`, `L_INT_K M_INT_K`, and for MoE `ID_L ID_M MMQID_L MMQID_M ID_INT_L ID_INT_M ID_INT_K_L ID_INT_K_M`.
   BM/BN must stay the same; invalid shapes are ignored with a warning. `GGML_VK_WT_PRINT=1` prints the tiles in use.
+- `GGML_VK_MMQID_K_SG=<n>`: subgroup size of the MoE integer dot matmul for the K-quants and IQ1-IQ3 (default: 8 on
+  Xe-LPG iGPUs, 16 elsewhere)
 - `GGML_VK_MMQ_IL=0` / `=1`: interleaved DP4a chains in the dense Q8_0 integer dot matmul off / on (default: on for
   Xe-LPG iGPUs only)
 - `GGML_VK_SUBGROUP_OVERRIDE="matmul=16,!iq3_s_q8_1=8"`: subgroup size by pipeline name substring; `!` also replaces a
