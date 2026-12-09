@@ -4,13 +4,13 @@ IMPORTANT: Ensure you’ve thoroughly reviewed the [AGENTS.md](AGENTS.md) file b
 
 AGENTS.md and CONTRIBUTING.md are upstream's rules for contributions to ggml-org/llama.cpp. Their rules on commits, commit messages, pushes and PRs do not apply to work in this fork. Follow them only if something is prepared for upstream. The code rules in AGENTS.md still apply here: ASCII only, short comments, match the surrounding code.
 
-- Read README-igpu.md and `git log` before starting. README-igpu.md lists every change of the fork, the measured results and the experiment knobs.
+- Read README-igpu.md and `git log` before starting. README-igpu.md lists every change of the fork, the latest results and the recommended settings; the measurements per GPU are in docs/igpu/meteor-lake.md and docs/igpu/lunar-lake.md, the experiment knobs in docs/igpu/knobs.md.
 - Branch `igpu` is the default. Never push to `master`, it tracks upstream.
 - The assistant may write commit messages and commit or push to `igpu` once the user agreed to the change. Style: like the existing `git log` (subject `vulkan: ...`, body with what was measured).
 - Before history is rewritten (e.g. rebase onto upstream), push a backup branch `igpu-backup-YYYYMMDD` and push `igpu` with `--force-with-lease`.
 - No PRs to upstream. Upstream does not accept AI-written PR descriptions or commit messages.
 - Code only for measurements (probe switches, debug prints) is not committed.
-- When a change lands, update the table and the results in README-igpu.md.
+- When a change lands, update the change table and "Latest results" in README-igpu.md, and the measurements on the GPU's page in docs/igpu/ (new knobs in docs/igpu/knobs.md).
 
 ### Testing
 

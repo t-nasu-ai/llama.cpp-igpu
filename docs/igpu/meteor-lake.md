@@ -1,0 +1,315 @@
+# Meteor Lake (Xe-LPG): measurements
+
+[Back to README-igpu.md](../../README-igpu.md)
+
+Core Ultra 5 135H, Arc Graphics (Xe-LPG, no matrix cores, DP4a). Prefill, token generation and flash attention, oldest experiments further down in each section.
+
+## Prefill, Meteor Lake
+
+Intel Core Ultra (Meteor Lake), Arc iGPU, DDR5-5600 x2, Windows, `-ngl 99`.
+
+| Model | Test | Upstream | This fork |
+|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | pp4096, `-ub 4096` | 79.0 t/s | 144.8 t/s |
+| Gemma-4 26B-A4B UD-IQ4_NL | pp512, `-ub 512` | 69.0 t/s | 90.9 t/s |
+| Gemma-4 26B-A4B UD-IQ4_NL | pp2048, `-ub 2048` | 80.4 t/s | 101.4 t/s |
+
+Core Ultra 5 135H, driver 32.0.101.8991, upstream 9fba51d vs this fork b9f1952, `-fa 0 -r 2`, 2 alternating runs (mean):
+
+| Model | pp512 (`-ub 512`) upstream / fork | pp2048 (`-ub 2048`) upstream / fork |
+|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 71.4 / 152.5 (+114%) | 95.0 / 197.3 (+108%) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 74.6 / 123.2 (+65%) | 102.5 / 183.9 (+79%) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 83.1 / 114.7 (+38%) | 101.6 / 128.3 (+26%) |
+| gpt-oss-20b UD-Q4_K_XL (MXFP4 experts) | 298.9 / 298.2 | 234.8 / 237.9 |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL (K-quant experts) | 35.1 / 35.1 | 49.8 / 49.4 |
+
+All `test-backend-ops` checks pass on this GPU (new IQ MMQ types, `GATED_DELTA_NET`, MMVQ forced on).
+
+MoE prefill, skipping the unused columns of a tile. The slow MoE prefill came from mostly empty MoE tiles, not from
+the quant decode: dense Q4_K mat-mul ran at 2000-2600 GFLOPS, the MoE ones at 100-290; SIMD8 and other MoE tiles did
+not help. The float / coopmat shader (`mul_mm.comp`) already skipped these columns upstream, the integer dot one
+(`mul_mmq.comp`) did not. Later session; the machine was slower than above, so compare within the table only.
+`-fa 0 -r 1`, 2 alternating runs (mean):
+
+| Model | pp512 before / after | pp2048 before / after |
+|---|---|---|
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL (128 experts) | 31.6 / 67.3 (+113%) | 44.3 / 55.0 (+24%) |
+| Qwen3.6-35B-A3B UD-IQ3_S (256 experts) | 80.0 / 145.5 (+82%) | 122.7 / 153.2 (+25%) |
+| Gemma-4 26B-A4B UD-IQ4_NL (128 experts) | 87.2 / 138.5 (+59%) | 92.0 / 110.5 (+20%) |
+| gpt-oss-20b UD-Q4_K_XL (32 experts) | 203.4 / 223.2 (+10%) | 170.9 / 184.0 (+8%) |
+
+The Gemma-4 and gpt-oss rows are not alternating: "before" is from the day before (4 runs), "after" is 3 runs of
+`-r 2` with 65e05a0, and the Windows power mode may have differed. Differences of 10% are within that noise; the
+Gemma-4 gain is not. As expected, few experts (full tiles) gain little.
+
+Skipping only the dot products gave about half of this (59.6 and 121.8 t/s at pp512). Forcing the smaller tile
+(32 columns instead of 64) instead was faster for Q2_K (pp512 52.5) but slower for every other model tested
+(Qwen3.6 IQ3_S / IQ2_XXS -20 to -34%, gpt-oss-20b -11%), and slower than column skipping with the 64-column tile.
+
+Dense Q8_0, interleaved DP4a chains (`MMQ_IL`). The Q8_0 integer dot matmul ran at 1.05-1.2 TOPS, below Q4_K
+(2.4-2.9). It spilled registers: the driver reports 2880 bytes of scratch memory for `matmul_q8_0_q8_1_1` and 0 for
+the Q4_K / Q6_K ones (seen on Lunar Lake with `GGML_VK_DISABLE_COOPMAT=1`, which runs the same shader with the same
+128 registers; `GGML_VK_PIPELINE_STATS=matmul`). Summing the rows of the register tile side by side instead of one row
+after the other removes the spill (scratch 0, 2815 -> 1407 instructions) and made it 1.3-1.6x faster in
+`test-backend-ops` on Meteor Lake (Lunar Lake DP4a path, 4096 x 512 x 14336: 22.9 -> 15.2 ms); Q4_K / Q5_K / Q6_K changed by -4 to +10% per op in the model (too small to show in pp512) and the MoE matmul (MUL_MAT_ID) lost up to
+11% in `test-backend-ops`, so it is on for dense Q8_0 only. Core Ultra 5 135H, driver 32.0.101.9028, `-fa 0 -ub 512 -r 2`,
+4 alternating rounds (median, all rounds in brackets):
+
+| Model | pp512 default | pp512 with IL (dense only) |
+|---|---|---|
+| Gemma-4 26B-A4B UD-IQ4_NL (Q8_0 dense layers) | 152.3 (149.7-158.4) | 182.2 (175.8-186.6), +19.7% |
+| Qwen3.6-35B-A3B UD-IQ3_S | 175.9 | 167.0 (one round 129.5; per-op times unchanged) |
+| gpt-oss-20b UD-Q4_K_XL | 251.9 | 242.7 (per-op times unchanged) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 69.9 | 69.8 |
+
+In the model (perf logger, one 512-token graph) the Gemma-4 Q8_0 matmuls went from 1.11-1.19 to 1.56-1.78 TOPS and
+the whole graph from 3,350 to 2,923 ms. Large GRF (256 registers) cannot be requested through Vulkan; `IGC_TotalGRFNum`
+in the environment or in the registry changed neither the compiled shaders nor the times on the Windows driver. Where pp512 time goes on this GPU (default settings, matmuls 88-97% of it):
+the MoE expert matmuls take 46% (Gemma-4), 53% (Qwen3.6), 68% (gpt-oss) and 89% (Qwen3-Coder) at 0.26-0.81 TOPS
+(MXFP4 1.67); all of them run on int8 MMQ (with `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT=1` they are 1.5-6x slower).
+
+MoE expert matmuls, subgroup size 8 (December 2026). With `-ub 2048` the matmuls are 72-92% of the prefill GPU time
+and the MoE ones (MUL_MAT_ID) 44-80% of it. Their integer dot pipelines for the K-quants and IQ1-IQ3 were pinned to
+subgroup size 16 and spilled 4.5-5.7 KB of registers each (`GGML_VK_PIPELINE_STATS`); the ones pinned to 8 (IQ4_NL,
+IQ4_XS, MXFP4, Q8_0) spilled 256-288 bytes and ran 3-6x faster. Moved to 8, the scratch is 384-864 bytes.
+Subgroup 32 doubled the spill and halved pp; BK_STEP 2 helped Q2_K / Q3_K only, and an if instead of the early
+break in the column loop did not change the spill. Core Ultra 5 135H, driver 32.0.101.9028:
+
+| MUL_MAT_ID, 128 experts / 8 used / 512 tokens (m=768, k=2048) | subgroup 16 | subgroup 8 |
+|---|---|---|
+| q2_K | 0.23 TOPS (5728 B scratch) | 0.94 TOPS (864 B) |
+| q3_K | 0.39 (4736 B) | 1.02 (384 B) |
+| q4_K | 0.54 (4576 B) | 1.49 (416 B) |
+
+| Model | pp512 before | pp512 subgroup 8 |
+|---|---|---|
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 71.6 (71.1-72.2) | 211.9 (195.8-212.5), 2.96x |
+| Gemma-4 26B-A4B UD-IQ4_NL (IQ3_S experts) | 153.7 (151.0-170.7) | 206.2 (178.7-208.7), 1.34x |
+| Qwen4-35B-A3B UD-IQ4_NL (Q4_K / Q5_K experts) | 140.7 (137.9-144.5) | 182.1 (170.0-183.0), 1.29x |
+| Qwen3.6-35B-A3B UD-IQ3_S | 175.3 (170.6-176.2) | 203.1 (166.2-210.3), 1.16x |
+| gpt-oss-20b UD-Q4_K_XL (MXFP4 experts, already 8) | 236.5 | 244.0 |
+
+`-ub 512 -fa 0 -r 2`, 3 alternating rounds, median (all rounds in brackets). test-backend-ops MUL_MAT_ID 1319/1319
+at subgroup 8.
+
+DP4a ceiling in a Vulkan shader (`dp4a-peak.ps1` with a test patch, not committed): a shader that runs independent
+DP4a accumulator chains in registers, dispatched with the op count of MUL_MAT 4096 x 512 x 14336. 4-32 chains per
+invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 required); with subgroup 32 it spills
+4.4 KB and drops to 0.8. The Q8_0 MMQ ran 1.41 TOPS on the same shape. Inferzero reports 13 TOPS for DP4a in OpenCL
+on Meteor Lake.
+
+## Token generation, Meteor Lake
+
+Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;
+"MMVQ forced" (`GGML_VK_FORCE_MMVQ=1`) shows the effect for the models whose MoE experts are all MMVQ-friendly types.
+
+| Model | upstream | fork (fp16 mat-vec) | fork, MMVQ forced |
+|---|---|---|---|
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 18.9 | 18.8 | 30.1 (+60%) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 15.8 | 16.2 | 23.1 (+46%) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 15.7 | 15.7 | 20.4 (+30%) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 14.7 | 14.6 | 13.1 (-10%) |
+| gpt-oss-20b UD-Q4_K_XL | 20.6 | 20.6 | 16.6 (-19%) |
+
+Per-op timings show which types win: Q8_0, MXFP4 and IQ4_NL mat-vecs are slower with MMVQ on this GPU, so the
+per-type default above keeps them on fp16. GPU time per token is at or above wall time, so submission is not the limit.
+
+The per-type default, measured later on the same machine (build 67e7220, other session, so compare within the table only):
+it matches the faster of the two other settings for every model.
+
+| Model | fork default (per type) | `GGML_VK_XE1_MMVQ_LEGACY=1` (fp16) | `GGML_VK_FORCE_MMVQ=1` |
+|---|---|---|---|
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 26.3 (25.2-27.4) | 17.0 | 26.9 (26.6-27.3) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 21.0 (20.4-21.6) | 15.3 | 21.3 (21.0-21.7) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 19.0 (18.8-19.3) | 14.4 | 19.2 (18.6-19.7) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 14.1 | 14.3 | 12.7 |
+| gpt-oss-20b UD-Q4_K_XL | 20.6 | 20.5 | 16.1 |
+
+MXFP4 MoE (gpt-oss) was slower with MMVQ in the single-subgroup shape used above, but faster with the large
+workgroup, which is now the default for MXFP4 `mul_mat_vec_id` on this GPU. gpt-oss-20b UD-Q4_K_XL, tg128,
+5 alternating rounds after 3 warm-up runs, build e2ab895 with a test patch, driver 32.0.101.9028:
+
+| MXFP4 MoE mat-vec | tg128 t/s mean (min-max) | us per call (perf logger) |
+|---|---|---|
+| fp16 path (old default) | 20.82 (19.36-21.40) | 415 |
+| MMVQ, large workgroup, 4 rows (new default) | 22.27 (21.74-22.46) / 22.36 (22.16-22.48) | 374-385 |
+| MMVQ, large workgroup, 1 row | 20.42 (20.15-20.64) | 431 |
+| MMVQ, large workgroup, subgroup 16 | 17.85 (17.69-17.97) | 512 |
+| MMVQ, large workgroup, subgroup 32 | 18.93 (18.37-19.14) | 482 |
+
+Check on the committed build (80c94d5, no patch, 3 alternating rounds of `-r 3`): 22.15 t/s (21.81-22.46) vs 20.88
+(20.69-21.16) with `GGML_VK_XE1_MMVQ_LEGACY=1` (which also puts the dense Q4_K mat-vecs back on fp16), faster in every round.
+
+The 4-row line was measured twice (the default and an explicit `GGML_VK_MMVQ_ID_ROWS=mxfp4=4`), which shows the
+noise of this run.
+
+Dense Q8_0 (Gemma-4 attention, shared FFN and output layer, 60% of its token time) is also faster with MMVQ and the
+large workgroup: every projection shape 15-20% faster per call (2112x2816 118 -> 98 us, 4096x2816 220 -> 179 us),
+the output layer 3%. tg128, 7 alternating rounds after 3 warm-up runs (build 80c94d5 with a test patch):
+
+| Q8_0 dense mat-vec | Gemma-4 26B-A4B UD-IQ4_NL | gpt-oss-20b UD-Q4_K_XL |
+|---|---|---|
+| fp16 path (old default) | 14.44 (13.14-15.18), last 5 rounds 14.92 | 22.06 (21.71-22.22) |
+| MMVQ, large workgroup, 2 rows (new default) | 15.83 (14.80-16.23), last 5 rounds 16.02 | 22.12 (21.67-22.48) |
+| MMVQ, large workgroup, 1 row | 14.43 (12.96-15.04) | 21.50 (21.30-21.80) |
+| MMVQ, large workgroup, 4 rows | 15.93 (14.97-16.29) | 22.15 (21.55-22.45) |
+
+The first two fp16 rounds of Gemma-4 were slow (13.1, 13.3), so the last 5 rounds are given as well (+7%). gpt-oss
+gains nothing: its Q8_0 is mostly the output layer. Q8_0 MoE stays on fp16.
+
+Check on the committed build (9db50c9, no patch; `test-backend-ops` MUL_MAT 2604/2604, MUL_MAT_ID 1197/1197),
+5 alternating rounds: Gemma-4 15.71 (15.26-15.94) vs 14.81 (14.38-15.02) with `GGML_VK_XE1_MMVQ_LEGACY=1` (1.06x,
+faster in every round; for this model LEGACY changes only the Q8_0 mat-vecs).
+
+Dense Q6_K (Qwen3.6 UD-IQ3_S: 56% of the token time; UD-IQ2_XXS 13%, Qwen3-Coder 15%) also takes MMVQ with the
+large workgroup now, with 4 rows. Dense Q4_K / Q5_K keep MMVQ with one subgroup: the large workgroup made them
+slower (Qwen3.6 UD-IQ2_XXS Q5_K 13.7 -> 16.0 ms per token, tg128 -4%). `mtl-kquant.ps1`, build cde13ae with a test
+patch, tg128 of 5 alternating rounds, mean (median):
+
+| dense Q6_K mat-vec | Qwen3.6 UD-IQ3_S | Qwen3.6 UD-IQ2_XXS | Qwen3-Coder UD-Q2_K_XL |
+|---|---|---|---|
+| fp16 path (old default) | 19.85 (19.97) | 23.03 (23.77) | 31.60 (31.64) |
+| MMVQ, one subgroup | 20.46 (20.48) | 24.34 (24.79) | 32.20 (32.23) |
+| MMVQ, large workgroup, default rows | 19.55 (19.64) | 24.87 (24.89) | 31.84 (31.81) |
+| MMVQ, large workgroup, 4 rows (new default) | 20.78 (20.94) | 24.83 (24.76) | 32.42 (32.52) |
+
+The 4-row setting was best or tied on all three (+5%, +4%, +3% by median; the fp16 rounds of the IQ2_XXS model
+include one at 19.2). Here the perf logger again disagreed with tg: it showed Q6_K slower with MMVQ on UD-IQ3_S
+(29.1 -> 31.4 ms per token) while tg went up.
+
+Gemma-4 IQ3_S gate_up (k=2816) and IQ4_NL down (k=704) were tried with the default shape, the large workgroup, lane
+splits and subgroup 8/16/32; none beat fp16 in tg128 (Gemma-4 fp16 15.09, MMVQ 14.70-14.95), so they stay on fp16. Per-op times from the perf logger did not predict tg here (it runs one
+op at a time): some shapes were faster per call and 20% slower in tg.
+
+## Token generation with flash attention on Meteor Lake
+
+At long context the decode attention read the KV cache at about 11 GB/s (Qwen3.6, depth 16384: 16.6 of 66 ms per
+token), while the weight mat-vecs read 30-70 GB/s. 256 threads per workgroup instead of 128 (build 9e1b619 with a test
+patch, 3 alternating rounds for `test-backend-ops perf`, 2 for llama-bench):
+
+| | 128 threads | 256 threads |
+|---|---|---|
+| FA, 2 KV heads x 8, 1 token, KV 16384, q8_0 | 1307 us | 835 us |
+| FA, same, f16 | 1466 us | 763 us |
+| Qwen3.6-35B-A3B UD-IQ3_S tg64 at d16384, `-fa 1` q8_0/q8_0 | 15.17 | 16.60 |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL tg64 at d4096, `-fa 1` | 14.80 | 20.04 |
+| Gemma-4 26B-A4B UD-IQ4_NL tg64 at d4096, `-fa 1` | 12.18 | 12.55 |
+| gpt-oss-20b UD-Q4_K_XL tg64 at d4096, `-fa 1` | 17.69 | 18.11 |
+
+More KV splits, 64 columns per block, 512 threads, row split 1 or 8 and d split 4 or 16 were slower or no better.
+
+## Flash attention per head size on Meteor Lake
+
+At depth 16384 the flash attention of Gemma-4 (head size 512 in its 5 global layers) and gpt-oss (head size 64) was
+far behind Lunar Lake: per call 5.3 ms (Lunar 1.25) and 2.2 ms (0.53) for one token, 856 ms (41) and 107 ms (9.2) for
+512 prompt rows at KV 8192 (`att-prof.ps1`). FLASH_ATTN_EXT alone, model shapes (2 KV heads x 8 for head size 256 and
+512, 8 KV heads x 8 with sinks for 64), `test-backend-ops perf` with a test patch that overrides the tile
+(`mtl-fa-sweep.ps1`, `mtl-fa-sweep2.ps1`, build 8fdcbb9), fastest of 2 rounds, us per call:
+
+| shape | old f16 | new f16 | old q8_0 | new q8_0 | new setting |
+|---|---|---|---|---|---|
+| hs 512, 1 token, KV 16384 | 7,176 | 4,745 | 5,473 | 3,903 | 512 threads, split_k 16 -> 8 |
+| hs 512, 512 rows, KV 8192 | 517,389 | 334,506 | 1,134,159 | 508,798 | 256 threads; f16 also 4 rows |
+| hs 256, 512 rows, KV 8192 | 194,761 | 121,420 | 124,831 | 124,831 | f16: 4 rows, d split 4 (q8_0 unchanged) |
+
+The prefill shapes apply above 32 rows only: the GQA limit for one token is taken from the 32-row tile, and fewer
+than 8 rows there would turn GQA off for the 8 query heads per KV head. Not changed:
+- hs 256, one token: the current default (256 threads, split_k 16) was best or tied.
+- hs 64 (gpt-oss), one token (now changed for a quantized K, see the next section): it runs without GQA on Meteor Lake (the 32-row tile has 4 rows, so 8 query heads do
+  not fit). With GQA a workgroup covers only its first block of rows (`i = 0` in `init_indices`), so the GQA ratio
+  must not exceed block_rows: with 4 rows the shader computed only 4 of the 8 heads (2 tests fail, and the time,
+  f16 573 us, is not comparable). With 8 rows it was slower (f16 707 -> 929 us, q8_0 1376 -> 1345). split_k,
+  columns and threads did not help either.
+- hs 64, prefill: the default was fastest.
+The q8_0 shader is a different shader (integer dot) and reacts differently: d split 4 made the hs 256 prefill 6x
+slower there, 4 rows 2-7x slower.
+
+Real models on the committed build (a6e6b61, no patch; `test-backend-ops` FLASH_ATTN_EXT 5693/5693), depth 8192,
+`mtl-fa-check.ps1`, mean of 2 alternating rounds, t/s. "old tile" is `GGML_VK_XE1_FA_DEFAULT_TILE=1` (all prefill
+tiles back, including the older q8_0 head size 256 one; the head size 512 token generation change stays):
+
+| model | KV | pp512 old tile | pp512 new | tg32 old tile | tg32 new |
+|---|---|---|---|---|---|
+| Gemma-4 26B-A4B UD-IQ4_NL | `-fa 1` f16 | 84.3 | 104.9 (+24%) | 11.79 | 11.99 |
+| Gemma-4 26B-A4B UD-IQ4_NL | `-fa 1` q8_0 | 64.5 | 89.7 (+39%) | 12.76 | 12.60 |
+| Qwen3.6-35B-A3B UD-IQ3_S | `-fa 1` f16 | 113.4 | 135.6 (+20%) | 18.37 | 17.83 |
+| Qwen3.6-35B-A3B UD-IQ3_S | `-fa 1` q8_0 | 114.8 | 136.2 (+19%) | 18.25 | 18.49 |
+
+`-fa 0` f16 at the same depth: Gemma-4 147.8 / 13.64, Qwen3.6 162.9 / 18.64. At depth 8192 the prefill without flash
+attention is still faster on this GPU, and Gemma-4 token generation too.
+
+## Flash attention token generation: row split and GQA fold (Meteor Lake)
+
+`GGML_VK_PIPELINE_STATS` works with the Windows driver (VK_KHR_pipeline_executable_properties); it reports no SIMD
+width or registers, but "Scratch Memory Size" shows register spills. Spilling shaders at the Gemma-4 / Qwen3.6 shapes:
+head size 512 with 8 GQA rows for one token, 5.3 KB (f16) / 5.8 KB (q8_0) with row split 4; the q8_0 (integer dot)
+prefill tiles, 4.4 KB (head size 256, 16 rows) and 3.4 KB (512, 8 rows). Lunar Lake runs the Intel kernels (`xe_fa`)
+there, none of them spills.
+
+Build 1f9f04f with a test patch (`igpu-probe-1126.ps1`, `igpu-probe-1127.ps1`), depth 16384, median of 3 (2 for the
+last two tables) alternating rounds, t/s:
+
+| tg32 at d16384 | old | new | |
+|---|---|---|---|
+| Gemma-4 26B-A4B UD-IQ4_NL, `-fa 1` f16, head size 512 row split 4 -> 8 | 11.11 | 13.14 | +18% |
+| same, q8_0 | 11.88 | 11.82 | no spill now, same speed |
+| gpt-oss-20b UD-Q4_K_XL, `-fa 1` q8_0, GQA fold of 4 | 13.05 | 13.92 | +7% |
+| same, f16 (not used) | 12.53 | 11.73 | -6% |
+
+Rechecked on the committed build ef7d063 (`igpu-check-mtl.ps1`, 2026-12-01, Core Ultra 5 135H, driver 32.0.101.9028,
+3 rounds, the new default always ran first): Gemma-4 `-fa 1` f16 12.24 vs 10.74 t/s with `GGML_VK_XE1_FA_DECODE_RS4=1`
+(+14%, faster in every round), q8_0 11.83 vs 11.72; gpt-oss q8_0 14.42 vs 13.61 with `GGML_VK_XE1_FA_NO_GQA_FOLD=1`
+(+6%, every round). `test-backend-ops -o FLASH_ATTN_EXT`: head size 512 148/148, head size 64 2057/2057.
+
+Tried, not changed:
+- Fewer rows for the q8_0 prefill tiles (no spills then): pp512 at d16384 Qwen3.6 99.6 -> 73.2 (8 rows) / 51.4 (4 rows),
+  Gemma-4 61.2 -> 40.4 / 37.7. The spills cost less than the smaller tiles.
+- The Xe core count (unknown to the backend on both iGPUs, which changes split_k guesses): 7 on Meteor Lake was 0-3%
+  slower at depth 0 and 5% slower for tg at d16384; 8 on Lunar Lake within 1% everywhere.
+
+Gemma-4 at d16384 with the new row split, pp512 / tg32: `-fa 0` f16 113.0 / 12.09, `-fa 1` f16 77.0 / 12.58,
+`-fa 1` q8_0 65.5 / 11.72. Token generation is now on par with `-fa 0`, prefill is not, so `-fa 0` stays the advice.
+
+## Flash attention vs `-fa 0` on Meteor Lake: per-call times and what was tried
+
+`mtl-fa-probe.ps1` with a test patch (not committed), 73b37d9, Meteor Lake. `test-backend-ops perf`, model shapes
+(2 KV heads x 8 for head size 256 / 512, 8 x 8 with sinks for 64), fastest of 2 rounds:
+
+| head size | KV | 1 token f16/f16 | 1 token q8_0/q8_0 | 512 rows f16/f16 | 512 rows q8_0/q8_0 |
+|---|---|---|---|---|---|
+| 64 | 16384 | 693 us, 48 GB/s | 1,262 us, 14 GB/s | 278 ms, 0.49 TFLOPS | 350 ms, 0.39 TFLOPS |
+| 256 | 16384 | 785 us, 43 GB/s | 766 us, 23 GB/s | 231 ms, 0.59 TFLOPS | 224 ms, 0.61 TFLOPS |
+| 512 | 16384 | 1,637 us, 41 GB/s | 4,237 us, 8 GB/s | 698 ms, 0.39 TFLOPS | 994 ms, 0.28 TFLOPS |
+
+The KQ product alone as one matmul (`MUL_MAT`, m = KV, n = 512, k = head size, 2 x 8 heads) runs at 1.5-1.6 TFLOPS
+with f16 K, also with the row stride of the cache view. The flash attention shader reaches 0.3-0.6 TFLOPS in prefill;
+that is why `-fa 0` is faster on this GPU, and closing the gap needs a new prefill kernel (not planned).
+
+Tried, not changed:
+- KQ from a q8_0 K cache through the integer dot product matmul (MMQ, DP4a): contiguous q8_0 K runs at 1.18-1.32
+  TFLOPS, about 20% slower than the f16 matmul. The reduction is only one head long (256 / 512), too short for the
+  integer path to pay off.
+- Converting a q8_0 K/V cache to f16 before prefill flash attention (as other GPUs do; upstream keeps Intel Xe1 out,
+  PR 25494). llama-bench d8192 pp512, 3 alternating rounds: Gemma-4 26B-A4B q8_0 94.1 -> 106.0 (f16 108.5,
+  `-fa 0` 148.7), Qwen3.6-35B-A3B 142.4 -> 144.4 (f16 141.4, `-fa 0` 172.6). The isolated op was 0.94-1.13x.
+  It only reaches the f16 cache, not `-fa 0`.
+- The q8_0 decode at head size 512 reads 8 GB/s against 41 GB/s with f16 (K and V both slow). Gemma-4 tg32 at d8192
+  costs 5% with a q8_0 cache (14.02 -> 13.29); not worked on.
+
+## Long context prefill on Meteor Lake (flash attention)
+
+Qwen3.6-35B-A3B UD-IQ3_S, pp512 at depth (`-d`), default `-ub 512`, 2 alternating runs (mean), build c271846 with a
+test patch for the tile shape. Meteor Lake has no Intel flash attention kernels, so the generic scalar shader runs:
+
+| Setting | d4096 | d16384 |
+|---|---|---|
+| `-fa 1`, q8_0/q8_0, old tile (8 rows, 128 threads) | 107.3 | 54.2 |
+| `-fa 1`, q8_0/q8_0, new tile (16 rows, 256 threads) | 120.1 | 68.8 |
+| `-fa 1`, f16 | 108.0 | 52.3 |
+| `-fa 0`, f16 | 124.8 | 83.8 |
+
+The new tile is slower for the f16 shader (`test-backend-ops perf`), so only the integer dot version uses it.
+Without flash attention, with f16 K/V the KQ and KQV products are ordinary matmuls. In an earlier run of the release
+build at the same depths, token generation (tg64) was also no slower with `-fa 0` and f16 K/V: 14.6/12.5 vs 12.6/12.2 t/s
+for `-fa 1` q8_0. `-fa 0` with only K in q8_0 was slow for token generation (7.9/8.7 t/s).
