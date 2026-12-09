@@ -243,6 +243,21 @@ Before the fix q8_0 prefill at 8k context was 2-3x slower than f16 for Gemma-4 a
 Token generation with a q8_0 KV cache, Qwen3.6-35B-A3B UD-IQ3_S, tg1024 at 16k context (`-d 16384`): generic shader
 23.2 t/s, Intel decode kernels reading q8_0 27.2 t/s (f16 cache: about 29).
 
+Where pp1024 time goes (December 2026, aaf221df1, `-ub 1024 -fa 0`, perf logger). Every prefill matmul runs the f16
+cooperative matrix shader (weights dequantized to f16): dense 9-15 TOPS, MoE 3.5-7.7 TOPS; the driver reports no
+register spill worth naming (64 bytes in 5 pipelines). Matmuls are 57-77% of the graph; Gated DeltaNet is 19%
+(Qwen3.8-27B) and 22% (Qwen3.6-35B-A3B), SOFT_MAX 12% for gpt-oss and Qwen3-Coder (with `-fa 0`).
+
+Tried, not changed: the int8 cooperative matrix MMQ (`mul_mmq_cm1.comp`, upstream enables it for AMD RDNA3/4 only).
+The driver reports an int8 shape of 8x16x32 (Sint32 accumulator, subgroup scope). Enabled for Intel, the large tile
+gives wrong results for most types (MUL_MAT_ID 353 of 1319 tests fail with it), and Q3_K, Q6_K and NVFP4 are wrong
+with every tile; the small and medium tiles pass for the other types. The shader reads the accumulator per lane in a
+layout that fits AMD. With the large tile it looked 20-47% faster per op (4096 x 512 x 14336: q4_0 13.6 -> 20.0
+TOPS), but those results were wrong. Without the large tile and those three types all tests pass and it is much
+slower than f16: q4_0 6.4, q8_0 4.7, MXFP4 4.8, Q4_K 3.8, IQ4_XS 5.5 TOPS against 11-14; pp1024 gpt-oss-20b 0.56x,
+Gemma-4 26B-A4B 0.68x, Qwen3-Coder-30B-A3B 0.70x, Qwen3.8-27B 0.69x. Int8 on XMX needs a shader written for the
+Intel layout.
+
 ### Token generation, Lunar Lake
 
 Intel Core Ultra (Lunar Lake), Arc 140V, LPDDR5X, Windows, `llama-bench -p 0 -n 128 -r 3`.
