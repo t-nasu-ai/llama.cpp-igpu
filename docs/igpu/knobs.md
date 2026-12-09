@@ -1,0 +1,44 @@
+# Knobs for experiments
+
+[Back to README-igpu.md](../../README-igpu.md)
+
+Environment variables read by the Vulkan backend of this fork. They are for A/B runs; the defaults are the measured best for each GPU.
+
+## Knobs for experiments (Vulkan, MMVQ)
+
+- `GGML_VK_FORCE_MMVQ=1` / `GGML_VK_DISABLE_MMVQ=1`: always / never use the integer dot mat-vec path
+- `GGML_VK_XE2_MMVQ_LEGACY=1`: upstream MMVQ selection and launch shapes on Xe2
+- `GGML_VK_MMVQ_ROWS`, `GGML_VK_MMVQ_ID_ROWS`: rows per workgroup, e.g. `4` or `q3_K=4,iq3_s=16`
+- `GGML_VK_MMVQ_WG`, `GGML_VK_MMVQ_ID_WG`: `subgroup` or `large`, same syntax
+- `GGML_VK_MMVQ_LANES`, `GGML_VK_MMVQ_ID_LANES`: lanes per row in the single-subgroup MMVQ shader, e.g. `iq3_s=4`
+  (default: the whole subgroup works on one row, except IQ3_S and IQ4_NL MoE on Xe2 which use 8; `iq3_s=16` turns that off).
+  Needs subgroup shuffle; lanes x values per lane must be a multiple of 32, other values are ignored.
+- `GGML_VK_MMVQ_SG`: subgroup size for the MMVQ pipelines (Intel), e.g. `16`
+- `GGML_VK_MMVQ_DEBUG=1`: log once per shape whether a mat-vec took the MMVQ path and why
+- `GGML_VK_XE1_MMVQ_LEGACY=1`: upstream MMVQ selection on Xe-LPG iGPUs with the Windows driver (fp16 for every type,
+  also no large workgroup for MXFP4 MoE and dense Q8_0 / Q6_K)
+
+## Knobs for experiments (Vulkan, MMQ / prefill, GPUs without matrix cores)
+
+- `GGML_VK_WT_<NAME>="BLOCK,BM,BN,BK,WM,WN,WMITER,TM,TN,TK,WARP"`: matmul warptile, `NAME` one of `L M S`, `L_MMQ M_MMQ`,
+  `L_INT M_INT`, `L_INT_K M_INT_K`, and for MoE `ID_L ID_M MMQID_L MMQID_M ID_INT_L ID_INT_M ID_INT_K_L ID_INT_K_M`.
+  BM/BN must stay the same; invalid shapes are ignored with a warning. `GGML_VK_WT_PRINT=1` prints the tiles in use.
+- `GGML_VK_MMQID_K_SG=<n>`: subgroup size of the MoE integer dot matmul for the K-quants and IQ1-IQ3 (default: 8 on
+  Xe-LPG iGPUs, 16 elsewhere)
+- `GGML_VK_MMQ_IL=0` / `=1`: interleaved DP4a chains in the dense Q8_0 integer dot matmul off / on (default: on for
+  Xe-LPG iGPUs only)
+- `GGML_VK_SUBGROUP_OVERRIDE="matmul=16,!iq3_s_q8_1=8"`: subgroup size by pipeline name substring; `!` also replaces a
+  size the backend already pins. Check results with `test-backend-ops` under the same setting.
+- `GGML_VK_XE_FA_NO_Q8_DECODE=1`: token generation with a q8_0 KV cache does not use the Intel flash attention decode kernels (old behavior)
+- `GGML_VK_XE1_FA_DECODE_WG128=1`: Xe-LPG, token generation keeps 128 threads per workgroup in the generic flash attention shader (old behavior)
+- `GGML_VK_XE1_FA_DEFAULT_TILE=1`: Xe-LPG, the generic flash attention shader keeps the default prefill tiles (head size 256 and 512, old behavior)
+- `GGML_VK_XE1_FA_DECODE_RS4=1`: Xe-LPG, token generation with head size 512 keeps row split 4 (old behavior)
+- `GGML_VK_XE1_FA_NO_GQA_FOLD=1`: Xe-LPG, a quantized K cache with more GQA heads than tile rows runs without GQA (old behavior)
+- `GGML_VK_XE2_FA_PH2_OLD_SHAPE=1`: Xe2, the flash attention decode phase 2 keeps blocks of 256 cells and 16 output columns for head size >= 256 (old behavior)
+- `GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT=1`: Xe2, the flash attention prefill kernel computes QK on rows / 16 subgroups for head size 256 / 512 (old behavior)
+- `GGML_VK_XE_FA_NO_DEQUANT=1`: a quantized KV cache converted to f16 for prefill does not use the Intel flash attention kernels (old behavior)
+- `GGML_VK_GDN_TB=N`: Gated DeltaNet (Intel variant) tokens per shared memory block for calls of up to 1024 tokens (Xe2 default 8, others 1)
+- `GGML_VK_MMVQ_IQ_SHMEM=1`: IQ2/IQ3 MMVQ copy the (bit-packed) grid table into shared memory per workgroup instead of reading it from a storage buffer
+
+PowerShell keeps environment variables for the whole session: remove them (`Remove-Item Env:NAME`) before
+measuring a baseline.
