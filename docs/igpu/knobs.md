@@ -38,6 +38,8 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
 - `GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT=1`: Xe2, the flash attention prefill kernel computes QK on rows / 16 subgroups for head size 256 / 512 (old behavior)
 - `GGML_VK_XE_FA_NO_DEQUANT=1`: a quantized KV cache converted to f16 for prefill does not use the Intel flash attention kernels (old behavior)
 - `GGML_VK_GDN_TB=N`: Gated DeltaNet (Intel variant) tokens per shared memory block for calls of up to 1024 tokens (Xe2 default 8, others 1)
+- `GGML_VK_GDN_LONG=N`: Gated DeltaNet (Intel variant) calls with more than N tokens use 1 token per block (default 1024)
+- `GGML_VK_GDN_COPY_V=N`: Gated DeltaNet (Intel variant) copies a strided v into a contiguous buffer when the call has more than N tokens; -1 never (Xe2 default 512, others -1)
 - `GGML_VK_MMVQ_IQ_SHMEM=1`: IQ2/IQ3 MMVQ copy the (bit-packed) grid table into shared memory per workgroup instead of reading it from a storage buffer
 
 PowerShell keeps environment variables for the whole session: remove them (`Remove-Item Env:NAME`) before
