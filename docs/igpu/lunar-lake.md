@@ -28,6 +28,30 @@ On Meteor Lake the same blocks do not help (t/s, same test, `GGML_VK_GDN_TB`; pp
 | 4 | 149.2 | 142.1 | 150.3 | 152.0 |
 | 8 | 132.9 | 138.2 | 140.3 | 146.9 |
 
+Contiguous copy of v (Lunar Lake). In the graph q, k and v of the delta net are views into the conv output; q and k
+go through the L2 norm and are contiguous, v is not: one token is 32 KB (Qwen3.6) or 40 KB (Qwen3.8-27B) after the
+previous one. `lunar-gdn-check.ps1` found GATED_DELTA_NET per call growing much faster than the token count from
+512 to 1024 tokens (Qwen3.6 3.79 -> 10.51 ms, x2.77; Qwen3.8-27B 5.82 -> 22.92 ms, x3.94; the matmuls x1.6-2.2).
+A graph probe that made each input contiguous with `ggml_cont` showed that only v matters. The backend now copies
+v into a contiguous buffer (prealloc_x) before the Intel variant when the call has more than 512 tokens (Xe2
+default, `GGML_VK_GDN_COPY_V`). Perf logger, `-p n -ub n -fa 1`, 2 alternating rounds, GATED_DELTA_NET per call
+with the copy included:
+
+| Model | n | copy off | copy on | graph |
+|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 1024 | 10.85-10.87 ms | 8.85-8.93 ms | -4.4% |
+| Qwen3.6-35B-A3B UD-IQ3_S | 2048 | 28.30-29.40 ms | 28.03-28.76 ms | same |
+| Qwen3.8-27B UD-Q3_K_XL | 1024 | 23.30-23.57 ms | 15.34-15.37 ms (-34%) | -6.6% |
+| Qwen3.8-27B UD-Q3_K_XL | 2048 | 41.68-42.20 ms | 42.09-42.22 ms | same |
+
+Above 1024 tokens per call the 1-token-per-block pipeline runs and the copy neither helps nor costs. 8 tokens per
+block at 2048 (`GGML_VK_GDN_LONG=100000`) was not faster with the copy either. t/s (3 alternating rounds, a slower
+day with about 3% noise): Qwen3.6 pp1024 658.4 -> 689.9 (+4.8%), Qwen3.8-27B pp1024 165.2 -> 169.2 (+2.4%); pp512
+does not use the copy. test-backend-ops GATED_DELTA_NET 98/98 on Lunar Lake with the default and with
+`GGML_VK_GDN_COPY_V=0` (copy at every size); on lavapipe with the Intel variant forced, breaking the copied strides
+failed the 11 tests with a strided v. The upstream chunked shader (`gated_delta_net_cm.comp`, XMX) cannot run here:
+the driver has no bf16 cooperative matrix (VK_KHR_shader_bfloat16) and no VK_EXT_cooperative_matrix_maintenance1.
+
 The MoE prefill tile (`mul_mm.comp`, coopmat) was checked too: the default (large, 128 columns) is the fastest for
 Qwen3.6 IQ3_S, Gemma-4 IQ4_NL and gpt-oss-20b; forcing 32 or 64 columns is 20-70% slower.
 

@@ -1074,6 +1074,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_ssm_scan_f32_d96;
     // Intel: one token per shared memory block, for calls with many tokens (null elsewhere)
     vk_pipeline pipeline_gated_delta_net_long[4][2];
+    // Intel: calls with more tokens than this use the _long pipeline
+    uint32_t gdn_long_min = 1024;
+    // Intel: calls with more tokens than this read v from a contiguous copy (-1: never)
+    int32_t gdn_copy_v_min = -1;
     vk_pipeline pipeline_ssm_scan_f32_d128;
     vk_pipeline pipeline_ssm_scan_f32_d256;
     vk_pipeline pipeline_ssm_scan_prefill_f32_d96;

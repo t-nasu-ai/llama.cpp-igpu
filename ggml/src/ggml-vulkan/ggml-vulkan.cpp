@@ -4967,6 +4967,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (const char * e = getenv("GGML_VK_GDN_TB")) {
                     gdn_tb_req = (uint32_t) std::max(1, atoi(e));
                 }
+                if (const char * e = getenv("GGML_VK_GDN_LONG")) {
+                    device->gdn_long_min = (uint32_t) std::max(0, atoi(e));
+                }
+                // Xe2: v is a strided view into the conv output (32-40 KB per token); above 512 tokens per call
+                // the scan is much slower on it than on a contiguous copy (Qwen3.8-27B pp1024 +8%).
+                device->gdn_copy_v_min = device->architecture == vk_device_architecture::INTEL_XE2 ? 512 : -1;
+                if (const char * e = getenv("GGML_VK_GDN_COPY_V")) {
+                    device->gdn_copy_v_min = atoi(e);
+                }
                 auto gdn_tb = [&](uint32_t want, uint32_t kda) {
                     const uint32_t g_len = kda ? S_V : 1u;
                     while (want > 1 && 2 * want * (2 * S_V + g_len + 1) * sizeof(float) > device->properties.limits.maxComputeSharedMemorySize) {
@@ -11797,7 +11806,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
                 case 128: si = 3; break;
                 default: return nullptr;
             }
-            if (!rep && dst->src[2]->ne[2] > 1024 && ctx->device->pipeline_gated_delta_net_long[si][kda]) {
+            if (!rep && dst->src[2]->ne[2] > ctx->device->gdn_long_min && ctx->device->pipeline_gated_delta_net_long[si][kda]) {
                 return ctx->device->pipeline_gated_delta_net_long[si][kda];
             }
             return ctx->device->pipeline_gated_delta_net[si][kda][rep];
@@ -13056,6 +13065,25 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
         src_buf[i] = ggml_vk_tensor_subbuffer(ctx, dst->src[i] ? dst->src[i] : src_q);
     }
 
+    // Intel scan: read v from a contiguous copy in prealloc_x, see gdn_copy_v_min
+    const bool copy_v = !use_cm && !replay && pipeline->parameter_count == 7 && ctx->device->gdn_copy_v_min >= 0 &&
+        n_tokens > (uint32_t)ctx->device->gdn_copy_v_min && !ggml_is_contiguous(src_v);
+    if (copy_v) {
+        const size_t v_size = ggml_nelements(src_v) * sizeof(float);
+        if (ctx->prealloc_size_x < v_size) {
+            ctx->prealloc_size_x = v_size;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
+        if (ctx->prealloc_x_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        vk_pipeline cpy = ggml_vk_get_cpy_pipeline(ctx, src_v, nullptr, GGML_TYPE_F32);
+        ggml_pipeline_request_descriptor_sets(ctx, cpy, 1);
+        const vk_subbuffer v_in = src_buf[2];
+        src_buf[2] = vk_subbuffer{ ctx->prealloc_x, 0, v_size };
+        ggml_vk_cpy_to_contiguous(ctx, subctx, cpy, src_v, v_in, src_buf[2]);
+    }
+
     vk_subbuffer mirror_buf{};
     if (use_v128) {
         const uint32_t LDP = GGML_VK_GDN_CM_LDP;
@@ -13082,9 +13110,9 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const uint32_t sk1 = (uint32_t)(src_k->nb[1] / sizeof(float));
     const uint32_t sk2 = (uint32_t)(src_k->nb[2] / sizeof(float));
     const uint32_t sk3 = (uint32_t)(src_k->nb[3] / sizeof(float));
-    const uint32_t sv1 = (uint32_t)(src_v->nb[1] / sizeof(float));
-    const uint32_t sv2 = (uint32_t)(src_v->nb[2] / sizeof(float));
-    const uint32_t sv3 = (uint32_t)(src_v->nb[3] / sizeof(float));
+    const uint32_t sv1 = copy_v ? S_v : (uint32_t)(src_v->nb[1] / sizeof(float));
+    const uint32_t sv2 = copy_v ? S_v * H : (uint32_t)(src_v->nb[2] / sizeof(float));
+    const uint32_t sv3 = copy_v ? S_v * H * n_tokens : (uint32_t)(src_v->nb[3] / sizeof(float));
     const uint32_t sb1 = (uint32_t)(src_beta->nb[1] / sizeof(float));
     const uint32_t sb2 = (uint32_t)(src_beta->nb[2] / sizeof(float));
     const uint32_t sb3 = (uint32_t)(src_beta->nb[3] / sizeof(float));
@@ -13137,7 +13165,7 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
              src_buf[6], src_buf[7], src_buf[8], src_buf[9]},
             pc, groups);
     }
-    if (use_v128) {
+    if (use_v128 || copy_v) {
         ctx->prealloc_x_need_sync = true;
     }
 }

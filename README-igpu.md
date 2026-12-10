@@ -27,6 +27,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Prefill, IQ1_S / IQ1_M | integer dot MMQ shaders (`8 * (grid + delta)` is an exact int8); UD-IQ2_XXS quants also contain many IQ1_S tensors | tests pass on Meteor Lake |
 | Qwen3.5/3.6 (Gated DeltaNet) | `gated_delta_net` variant that shares each token's k/q between 16 subgroups via shared memory (Intel only) | measured |
 | Qwen3.5/3.6 prefill, Xe2 | that variant loads k/q/g/beta of 8 tokens per shared memory block, so the workgroup waits once per 8 tokens instead of every token; calls with more than 1024 tokens keep 1 token per block (slower with 8). `GGML_VK_GDN_TB=N` sets the block size | measured on Lunar Lake |
+| Qwen3.5/3.6 prefill, Xe2, more than 512 tokens per call | v of the delta net is a strided view (32-40 KB per token); the Intel variant now reads it from a contiguous copy (`GGML_VK_GDN_COPY_V`) | measured on Lunar Lake |
 | Token generation, IQ2_S / IQ3_S / IQ4_NL | integer dot mat-vec (MMVQ) shaders, incl. MoE (`mul_mat_vec_id`) | measured on Lunar Lake |
 | Token generation, IQ2_XXS / IQ2_XS / IQ3_XXS | integer dot mat-vec (MMVQ) shaders, incl. MoE; grid from the storage buffer like IQ2_S / IQ3_S | measured on Lunar Lake |
 | Token generation, Xe2 + Windows driver | MMVQ for every type that has it (upstream: Q2_K/Q3_K/Q6_K only), tuned rows per workgroup (Q6_K: 4); dense Q3_K with one subgroup and 2 rows instead of the large workgroup (Gemma-4 31B tg +2.7%), dense IQ3_S / IQ3_XXS 4 rows instead of 8 (Qwen3.8-27B tg +2.1%); IQ3_S MoE 4 rows instead of 16 (Gemma-4 26B-A4B tg +3%, Qwen4-35B-A3B UD-IQ3_S +1.5%) | measured on Lunar Lake |
@@ -120,6 +121,7 @@ The charts and the upstream comparison above are from 2026-12-04. Changes since 
 | Meteor Lake | dense Q8_0 integer dot matmul with interleaved DP4a chains (was spilling 2880 bytes) | pp512 Gemma-4 26B-A4B 152.3 -> 182.2 (+19.7%) |
 | Lunar Lake | IQ3_S MoE mat-vec with 4 rows instead of 16 | tg128 Gemma-4 26B-A4B 23.29 -> 24.09, Qwen4-35B-A3B UD-IQ3_S 23.94 -> 24.31 |
 | Lunar Lake | dense 27B: keep `-ub 1024` (see Recommended settings) | Qwen3.8-27B pp2048 `-ub 1024` 185, `-ub 2048` 155 t/s |
+| Lunar Lake | Gated DeltaNet reads v from a contiguous copy above 512 tokens per call | GATED_DELTA_NET per call at 1024 tokens: Qwen3.8-27B 23.4 -> 15.4 ms (graph -6.6%), Qwen3.6-35B-A3B 10.9 -> 8.9 ms (graph -4.4%); pp1024 Qwen3.6 658.4 -> 689.9 t/s |
 
 Where prefill time goes now: on Meteor Lake the matmuls are 72-92% of the GPU time, at 1.5-2.9 TOPS dense against a
 measured DP4a ceiling of about 10 TOPS in a Vulkan shader. On Lunar Lake every prefill matmul runs the f16 XMX shader
