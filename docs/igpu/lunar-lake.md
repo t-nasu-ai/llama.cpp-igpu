@@ -88,6 +88,24 @@ slower than f16: q4_0 6.4, q8_0 4.7, MXFP4 4.8, Q4_K 3.8, IQ4_XS 5.5 TOPS agains
 Gemma-4 26B-A4B 0.68x, Qwen3-Coder-30B-A3B 0.70x, Qwen3.8-27B 0.69x. Int8 on XMX needs a shader written for the
 Intel layout.
 
+Cooperative matrix layout on Lunar Lake (driver 101.9028), from a standalone probe (not committed) that loads
+matrices with known (row, col) values and prints which lane and element hold them. Shapes: 8x16x32 s8/u8 -> s32/u32,
+8x16x16 f16 -> f32 and f16 -> f16, subgroup scope. A coopMatMulAdd with A = [I 0] gave the same accumulator layout
+as coopMatLoad for every shape and subgroup size. The accumulator (8 x 16) is the same for int8 and f16:
+
+| Subgroup size | Lane | Element e | Row of element e |
+|---|---|---|---|
+| 16 | column | row | `e` |
+| 32 (default when not required) | column + 16 * (row & 1) | row / 2 | `2e + lane / 16` |
+
+`cm_elem_row()` in `mul_mmq_cm1.comp` (`row_half = lane / TN`, TN = 16 here) matches both: the RDNA3 formula
+`row_half + 2e` is the subgroup 32 layout, the RDNA4 formula `e + row_half * CM_ELEMS` is the subgroup 16 layout.
+The shader takes the RDNA3 formula on Intel and ran at subgroup 32, so the accumulator rows were read correctly and
+the wrong results above have another cause. Likely for Q3_K, Q6_K and NVFP4: they have one scale per 16 values, the
+AMD int8 shape has K = 16, the Intel one K = 32, so one multiply mixes two scales (not checked). The large tile
+failures for the other types are not explained yet. A and B are loaded with coopMatLoad from shared memory, so their
+layouts do not matter for the shader. Even where it was correct it ran at 0.56-0.70x of the f16 path.
+
 ## Token generation, Lunar Lake
 
 Intel Core Ultra (Lunar Lake), Arc 140V, LPDDR5X, Windows, `llama-bench -p 0 -n 128 -r 3`.
