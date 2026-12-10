@@ -99,6 +99,27 @@ invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 r
 4.4 KB and drops to 0.8. The Q8_0 MMQ ran 1.41 TOPS on the same shape. Inferzero reports 13 TOPS for DP4a in OpenCL
 on Meteor Lake.
 
+Register tile of the dense integer dot matmul (tried, not changed). Meteor Lake runs the 64 x 64 tile with 128
+threads and 32 sums per thread: `M_INT` (q8_0, q4_0, q5_0, iq4_nl, mxfp4) 4 A rows x 8 B columns per thread,
+`M_INT_K` (K-quants, iq1-iq3) 2 x 16. `mtl-mmq-tile.ps1` swept 10 other tiles with `GGML_VK_WT_M_INT` /
+`GGML_VK_WT_M_INT_K` (95cd6c6a4, pp512, `-ub 512 -fa 0`). test-backend-ops MUL_MAT passed for all of them.
+
+| tile (threads, sums per thread) | q8_0 TOPS (Gemma-4) | spill | Gemma-4 t/s | Qwen3.6 t/s | Qwen3-Coder t/s |
+|---|---|---|---|---|---|
+| default (128, 32) | 1.97-2.38 | 0 | 250.6 | 242.7 | 282.4 |
+| `M_INT` 4 x 4 (256, 16) | 2.30-2.68 | 1120 B | 245.3 | 266.0 | 281.4 |
+| `M_INT` 2 x 16 (128, 32) | 2.06-2.55 | 0 | 244.5 | 275.3 | 277.1 |
+| `M_INT` WARP 16 (128, 32) | 2.00-2.41 | 0 | 263.1 | 276.5 | 285.0 |
+| `M_INT` 8 x 8 / 4 x 16 (64, 64) | 1.03-1.40 | 256-1536 B | 194.2 / 202.6 | 273.9 / 274.7 | 280.1 / 284.8 |
+| `M_INT_K` 4 x 16 (64, 64) | - | 288-384 B | 269.6 | 201.8 | 249.5 |
+
+TOPS from one perf logger run per tile; t/s median of 2 alternating rounds (`-r 2`). Run-to-run noise was about 7%:
+Gemma-4 moved between 254 and 270 t/s with `M_INT_K` tiles that its q8_0 matmuls do not use. The 4 x 4 tile was the
+fastest q8_0 tile in 7 of 8 shapes in the perf logger (dense q8_0 686 ms vs 783 ms per graph), but the t/s does not
+show it. The K-quant tiles were not faster than the default for q4_K / q5_K / q6_K. Only the 64-thread tiles are
+clearly worse (-17 to -22%). At `-ub 512` the dense q8_0 / q6_K matmuls run 2.0-2.4 TOPS and q4_K 2.8-3.8; at
+`-ub 2048` (pp-ops2) the same types ran 1.35-1.5 and 2.6-2.8.
+
 ## Token generation, Meteor Lake
 
 Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;
