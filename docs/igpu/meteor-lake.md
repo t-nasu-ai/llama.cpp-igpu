@@ -361,6 +361,24 @@ shader runs about 0.55-0.8 TFLOPS at every depth, and `-fa 0` (1.5 TFLOPS, compu
 at depth 0 because it does twice the work there. Not memory traffic: the head size 256 tile with 4 rows was faster
 than 8 rows at KV 8192 (195 -> 121 ms per call, see the Xe-LPG prefill tiles), although 4 rows read K and V twice
 as often.
+
+Subgroup reductions and f16 accumulation in the flash attention prefill (tried, not changed). On Intel the shader
+reduces row max, row sum and the output through shared memory with barriers. `fa-sg-probe` (not committed) let
+Xe-LPG prefill use subgroup reductions (subgroup 32 or 16, one row group per subgroup) or f16 accumulation.
+test-backend-ops FLASH_ATTN_EXT 32/32 for all settings on Meteor Lake. `mtl-fa-sg.ps1`, pp512 at depth 8192,
+`-ub 512`, f16 cache:
+
+| setting | instructions / scratch (Qwen3.6) | FLASH_ATTN ms per graph Qwen3.6 / Gemma-4 | t/s Qwen3.6 / Gemma-4 |
+|---|---|---|---|
+| `-fa 0` | - | - | 209.5 / 198.5 |
+| default | 5940 / 0 | 1236, 1222 / 2159, 2078 | 165.3 / 132.1 |
+| subgroup 32 | 12968 / 11744 | 7424, 7509 / 8306, 8452 | 55.1 / 51.2 |
+| subgroup 16 | 8970 / 4512 | 2639, 2566 / 6676, 6946 | 111.7 / 58.8 |
+| f16 accumulation | 5659 / 0 | 1206, 1204 / 1989, 1986 | 162.3 / 137.5 |
+
+t/s median of 3 alternating rounds (`-r 1`). The subgroup shuffles spill 4.5-11.7 KB of registers and are 2-6x
+slower; f16 accumulation saves 2-8% of the flash attention time, within the noise in t/s, and would need an accuracy
+check. Neither closes the gap to `-fa 0` at depth; that would take a new prefill kernel.
 Pipeline stats: no spill in the flash attention (4422-5969 instructions) or soft_max (8381) pipelines.
 
 SOFT_MAX (tried, not changed). In the models it ran 53-65 GB/s (8 bytes per element) for rows of 512, 768, 1536,
