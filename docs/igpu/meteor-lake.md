@@ -93,11 +93,40 @@ break in the column loop did not change the spill. Core Ultra 5 135H, driver 32.
 `-ub 512 -fa 0 -r 2`, 3 alternating rounds, median (all rounds in brackets). test-backend-ops MUL_MAT_ID 1319/1319
 at subgroup 8.
 
+MoE BK_STEP 2 for Q2_K / Q3_K (December 2026). The MoE integer dot shader loads one K block per shared memory step
+(BK_STEP 1, upstream); now a spec constant (`MMQID_BK_STEP`), 2 for Q2_K and Q3_K on Xe-LPG (`GGML_VK_MMQID_BK=n`
+sets all types). Scratch at subgroup 8: Q2_K 864 -> 384 bytes, Q3_K 384 -> 0. `mtl-mmqid-bk.ps1`, `-fa 0 -r 2`,
+`-ub` = p, 3 alternating rounds, t/s:
+
+| Model | test | BK 1 (before) | default (Q2_K / Q3_K at 2) | BK 2 for all types |
+|---|---|---|---|---|
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | pp512 | 272.7 [273.6, 260.8, 272.7] | 293.9 [293.9, 298.8, 274.4] (+7.8%) | 287.5 |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | pp2048 | 209.6 [209.6, 215.5, 177.8] | 216.4 [217.7, 216.4, 212.6] (+3.2%) | 217.4 |
+| Qwen3.6-35B-A3B UD-IQ3_S | pp512 | 265.8 | 261.5 (not affected) | 203.3 (-24%) |
+| Qwen3.6-35B-A3B UD-IQ3_S | pp2048 | 287.1 | 291.4 (not affected) | 246.6 (-14%) |
+
+BK 2 for the IQ types is slower, so only Q2_K / Q3_K. test-backend-ops MUL_MAT_ID 397/397 on Meteor Lake with the
+default, BK 2 and BK 4; on lavapipe (integer dot test hack) 293/293 with BK 1 / 2 / 4, and a broken A offset failed
+22 of 34 Q2_K / Q3_K tests with BK 2.
+
 DP4a ceiling in a Vulkan shader (`dp4a-peak.ps1` with a test patch, not committed): a shader that runs independent
 DP4a accumulator chains in registers, dispatched with the op count of MUL_MAT 4096 x 512 x 14336. 4-32 chains per
 invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 required); with subgroup 32 it spills
 4.4 KB and drops to 0.8. The Q8_0 MMQ ran 1.41 TOPS on the same shape. Inferzero reports 13 TOPS for DP4a in OpenCL
 on Meteor Lake.
+
+Register GEMM in the inferzero style (`w8gemm`, a standalone Vulkan benchmark, not committed): one lane per output
+row with the weights loaded straight into registers, activations spread over the subgroup with constant-index
+`subgroupBroadcast`, no shared memory and no barriers; int8 x int8 with a scale per 32 (like Q8_0 x Q8_1), f32 out.
+Correct against a CPU reference for every tile. Best tiles, subgroup 16, 32 sums per lane, no spill:
+
+| shape (M x N x K) | 2 rows x 16 tokens per lane | 1 row x 32 tokens per lane | Q8_0 MMQ today |
+|---|---|---|---|
+| 14336 x 512 x 4096 | 6.49 TOPS (16-byte loads) | 6.30 | 1.41 (dp4a-peak run) |
+| 2816 x 2048 x 2816 | 7.09 (4 subgroups per workgroup) | 6.89 | about 1.9 at `-ub 2048` in Gemma-4 |
+
+Constant broadcasts do not spill; 64 sums per lane spill 2.2-2.7 KB and drop to 0.9-4.9 TOPS, subgroup 32 spills
+3-8.5 KB (0.4-0.9 TOPS), subgroup 8 reaches 4.9. So the shape of the shader, not Vulkan, holds the MMQ at 1.4-2.4.
 
 Register tile of the dense integer dot matmul (tried, not changed). Meteor Lake runs the 64 x 64 tile with 128
 threads and 32 sums per thread: `M_INT` (q8_0, q4_0, q5_0, iq4_nl, mxfp4) 4 A rows x 8 B columns per thread,

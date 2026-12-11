@@ -2053,6 +2053,17 @@ static uint32_t ggml_vk_mmq_swz(const vk_device& device) {
     return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma ? 8u : 1u;
 }
 
+// MoE integer dot matmul: K blocks per shared memory load (BK_STEP, 1 upstream). Xe-LPG: 2 for Q2_K / Q3_K,
+// which still spill after the move to subgroup 8 (Qwen3-Coder-30B-A3B UD-Q2_K_XL pp512 about +6%).
+static uint32_t ggml_vk_mmqid_bk_step(const vk_device& device, ggml_type type_a) {
+    static const char * env = getenv("GGML_VK_MMQID_BK");
+    if (env) {
+        return (uint32_t) std::max(1, atoi(env));
+    }
+    const bool xe1 = device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma;
+    return xe1 && (type_a == GGML_TYPE_Q2_K || type_a == GGML_TYPE_Q3_K) ? 2u : 1u;
+}
+
 static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
 
     // FLOAT_TYPE in the shader is float16_t with fp16 support, otherwise float.
@@ -2118,8 +2129,8 @@ static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std:
 
     const uint32_t BM = warptile[1];
     const uint32_t BN = warptile[2];
-    // mul_mmq.comp: BK_STEP=1 for MUL_MAT_ID, 4 otherwise.
-    const uint32_t BK_STEP = mul_mat_id ? 1u : 4u;
+    // mul_mmq.comp: BK_STEP=MMQID_BK_STEP for MUL_MAT_ID, 4 otherwise.
+    const uint32_t BK_STEP = mul_mat_id ? ggml_vk_mmqid_bk_step(device, src0_type) : 4u;
 
     const uint32_t buf_a_size = BM * BK_STEP * block_a_size;
     const uint32_t buf_b_size = BN * BK_STEP * block_b_size;
@@ -3597,14 +3608,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                  uint32_t rsgs = 0) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
             if (!tc.empty()) {
-                // constant_id 11 is MMQ_SUDOT, 12 is MMQ_IL, 13 is MMQ_SWZ
+                // constant_id 11 is MMQ_SUDOT, 12 is MMQ_IL, 13 is MMQ_SWZ, 14 is MMQID_BK_STEP
                 const bool il = ggml_vk_mmq_use_il(device, key.type_a, key.mul_mat_id);
                 const uint32_t swz = ggml_vk_mmq_swz(device);
-                spec_fn_t mmq_spec = [&, il, swz](const std::vector<uint32_t>& wt, bool) {
+                const uint32_t bk_id = key.mul_mat_id ? ggml_vk_mmqid_bk_step(device, key.type_a) : 1u;
+                spec_fn_t mmq_spec = [&, il, swz, bk_id](const std::vector<uint32_t>& wt, bool) {
                     std::vector<uint32_t> spec = wt;
                     spec.push_back(ggml_vk_mmq_use_sudot(device) ? 1u : 0u);
                     spec.push_back(il ? 1u : 0u);
                     spec.push_back(swz);
+                    spec.push_back(bk_id);
                     return spec;
                 };
                 create_mm_pipelines(key, tc, name, len, data, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs, false);

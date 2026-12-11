@@ -25,6 +25,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Prefill, Xe-LPG iGPU, dense Q8_0 | the integer dot shader (`mul_mmq.comp`) sums all rows of the register tile word by word (independent DP4a chains side by side), then does each row's scale math (`MMQ_IL`); same sums, same order | measured on Meteor Lake |
 | Prefill, Xe-LPG iGPU, dense integer dot matmul at large batches | each tile of A (weights) does 8 tiles of B one after another (`MMQ_SWZ`, `GGML_VK_MMQ_SWZ`), so the weights stay in cache at `-ub 2048` | measured on Meteor Lake |
 | Prefill, Xe-LPG iGPU, MoE K-quants and IQ1-IQ3 | the MoE integer dot matmul (MUL_MAT_ID) of these types runs with subgroup size 8 instead of 16, like the other MoE types; at 16 it spilled registers | measured on Meteor Lake |
+| Prefill, Xe-LPG iGPU, MoE Q2_K and Q3_K | the MoE integer dot matmul loads 2 K blocks per shared memory step (`MMQID_BK_STEP`, `GGML_VK_MMQID_BK`); Q2_K spill 864 -> 384 bytes | measured on Meteor Lake |
 | Prefill, IQ1_S / IQ1_M | integer dot MMQ shaders (`8 * (grid + delta)` is an exact int8); UD-IQ2_XXS quants also contain many IQ1_S tensors | tests pass on Meteor Lake |
 | Qwen3.5/3.6 (Gated DeltaNet) | `gated_delta_net` variant that shares each token's k/q between 16 subgroups via shared memory (Intel only) | measured |
 | Qwen3.5/3.6 prefill, Xe2 | that variant loads k/q/g/beta of 8 tokens per shared memory block, so the workgroup waits once per 8 tokens instead of every token; calls with more than 1024 tokens keep 1 token per block (slower with 8). `GGML_VK_GDN_TB=N` sets the block size | measured on Lunar Lake |
@@ -121,6 +122,7 @@ The charts and the upstream comparison above are from 2026-12-04. Changes since 
 | Meteor Lake | MoE integer dot matmul for K-quants and IQ1-IQ3 at subgroup size 8 (was 16, spilled 4.5-5.7 KB of registers) | pp512 Qwen3-Coder-30B-A3B UD-Q2_K_XL 71.6 -> 211.9 (2.96x), Gemma-4 26B-A4B UD-IQ4_NL 153.7 -> 206.2 (1.34x), Qwen4-35B-A3B UD-IQ4_NL 140.7 -> 182.1 (1.29x), Qwen3.6-35B-A3B UD-IQ3_S 175.3 -> 203.1 (1.16x) |
 | Meteor Lake | dense Q8_0 integer dot matmul with interleaved DP4a chains (was spilling 2880 bytes) | pp512 Gemma-4 26B-A4B 152.3 -> 182.2 (+19.7%) |
 | Meteor Lake | dense integer dot matmul does 8 tiles of B per tile of A | Gemma-4 26B-A4B pp2048 (`-ub 2048`, `-fa 0`) 219.5 -> 243.1 (+10.8%); pp512 unchanged |
+| Meteor Lake | MoE Q2_K / Q3_K with 2 K blocks per shared memory step | Qwen3-Coder-30B-A3B UD-Q2_K_XL pp512 272.7 -> 293.9 (+7.8%), pp2048 (`-ub 2048`) 209.6 -> 216.4 |
 | Lunar Lake | IQ3_S MoE mat-vec with 4 rows instead of 16 | tg128 Gemma-4 26B-A4B 23.29 -> 24.09, Qwen4-35B-A3B UD-IQ3_S 23.94 -> 24.31 |
 | Lunar Lake | dense 27B: keep `-ub 1024` (see Recommended settings) | Qwen3.8-27B pp2048 `-ub 1024` 185, `-ub 2048` 155 t/s |
 | Lunar Lake | Gated DeltaNet reads v from a contiguous copy above 512 tokens per call | GATED_DELTA_NET per call at 1024 tokens: Qwen3.8-27B 23.4 -> 15.4 ms (graph -6.6%), Qwen3.6-35B-A3B 10.9 -> 8.9 ms (graph -4.4%); pp1024 Qwen3.6 658.4 -> 689.9 t/s |
