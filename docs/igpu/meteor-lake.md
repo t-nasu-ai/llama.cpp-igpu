@@ -120,6 +120,26 @@ show it. The K-quant tiles were not faster than the default for q4_K / q5_K / q6
 clearly worse (-17 to -22%). At `-ub 512` the dense q8_0 / q6_K matmuls run 2.0-2.4 TOPS and q4_K 2.8-3.8; at
 `-ub 2048` (pp-ops2) the same types ran 1.35-1.5 and 2.6-2.8.
 
+Tile order of the dense integer dot matmul. `mtl-mmq-tile2.ps1` ran the same 2048 tokens at `-ub 512` and
+`-ub 2048` (perf logger, 2 alternating rounds): dense q8_0 (Gemma-4) 2.22 / 2.27 vs 1.86 / 1.88 TOPS (-17% at
+`-ub 2048`), q6_K -7%, q4_K and q5_K the same. The shader walks all tiles of A (the weights) for one tile of B, then
+the next tile of B: with 32 tiles of B per call the weights (8 MB for a Gemma-4 q8_0 matrix) come from memory again
+for each. `MMQ_SWZ` (spec constant 13, `GGML_VK_MMQ_SWZ=g`) renumbers the workgroups so that each tile of A does g
+tiles of B one after another; only for dense MUL_MAT without split-k. Default 8 on Xe-LPG. `mtl-mmq-swz.ps1`, -fa 0:
+
+| g | Gemma-4 pp2048 (`-ub 2048`) | Gemma-4 pp512 | Qwen3-Coder-30B-A3B pp2048 (`-ub 2048`) |
+|---|---|---|---|
+| 1 (as before) | 219.5 [221.5, 216.2, 219.5] | 267.1 [267.1, 253.5, 269.9] | 208.6 [208.6, 211.4, 208.6] |
+| 4 | 233.8 [233.8, 222.4, 243.4] | 255.4 [264.6, 255.4, 253.9] | 193.1 [208.3, 193.1, 172.5] |
+| 8 | **243.1** [243.1, 219.5, 244.6] | 266.0 [270.0, 253.5, 266.0] | 211.5 [211.5, 204.8, 211.6] |
+| 16 | 237.9 [237.9, 225.6, 240.0] | 257.5 [257.5, 269.3, 250.4] | 193.9 [189.1, 198.9, 193.9] |
+
+t/s, median of 3 alternating rounds (`-r 2`, all rounds in brackets). The perf logger runs were noisy (the first
+round was slower for every g), but in the second round dense q8_0 at `-ub 2048` went from 1.07 TOPS at g = 1 to
+1.55-1.62 at g = 4-16; at `-ub 512` (8 tiles of B per call) g made no difference. Qwen3-Coder is mostly MoE, which
+this does not touch. test-backend-ops MUL_MAT 826/826 on Meteor Lake with g = 8 and g = 3; on lavapipe (coopmat off,
+integer dot test hack) 539/539 with g = 1, 3, 8, and a broken column index failed 11 tests with g = 3.
+
 ## Token generation, Meteor Lake
 
 Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;

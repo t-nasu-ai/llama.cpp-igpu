@@ -2043,6 +2043,16 @@ static bool ggml_vk_mmq_use_il(const vk_device& device, ggml_type type_a, bool m
     return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma;
 }
 
+// Dense MMQ: B tiles done one after another for each A tile (1: A tiles first). Xe-LPG: 8, keeps the weights in
+// cache at -ub 2048 (Gemma-4 26B-A4B pp2048 219.5 -> 243.1 t/s).
+static uint32_t ggml_vk_mmq_swz(const vk_device& device) {
+    static const char * env = getenv("GGML_VK_MMQ_SWZ");
+    if (env) {
+        return (uint32_t) std::max(1, atoi(env));
+    }
+    return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma ? 8u : 1u;
+}
+
 static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
 
     // FLOAT_TYPE in the shader is float16_t with fp16 support, otherwise float.
@@ -3587,12 +3597,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                  uint32_t rsgs = 0) {
             auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
             if (!tc.empty()) {
-                // constant_id 11 is MMQ_SUDOT, 12 is MMQ_IL
+                // constant_id 11 is MMQ_SUDOT, 12 is MMQ_IL, 13 is MMQ_SWZ
                 const bool il = ggml_vk_mmq_use_il(device, key.type_a, key.mul_mat_id);
-                spec_fn_t mmq_spec = [&, il](const std::vector<uint32_t>& wt, bool) {
+                const uint32_t swz = ggml_vk_mmq_swz(device);
+                spec_fn_t mmq_spec = [&, il, swz](const std::vector<uint32_t>& wt, bool) {
                     std::vector<uint32_t> spec = wt;
                     spec.push_back(ggml_vk_mmq_use_sudot(device) ? 1u : 0u);
                     spec.push_back(il ? 1u : 0u);
+                    spec.push_back(swz);
                     return spec;
                 };
                 create_mm_pipelines(key, tc, name, len, data, pc_size, pc, mmq_spec, false, rsgs > 0, rsgs, false);

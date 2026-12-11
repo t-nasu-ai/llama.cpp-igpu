@@ -87,6 +87,8 @@ layout (constant_id = 10) const uint WARP = 32;
 layout (constant_id = 11) const bool MMQ_SUDOT = false;
 // Interleave the DP4a chains of all rows of the register tile (types with MMQ_IL_SUPPORTED)
 layout (constant_id = 12) const bool MMQ_IL = false;
+// Tiles of B done one after another for each tile of A (1: A tiles first), keeps A in cache for large N
+layout (constant_id = 13) const uint MMQ_SWZ = 1;
 
 #define BK 32
 
@@ -132,7 +134,7 @@ void main() {
     _ne1 = data_row_map[2 + 2 * tile_idx];
     const uint ic = 0;
 #else
-    const uint ic = gl_WorkGroupID.y;
+    uint ic = gl_WorkGroupID.y;
 #endif
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
@@ -151,8 +153,19 @@ void main() {
 #endif
 
     const uint blocks_m = (p.M + BM - 1) / BM;
-    const uint ir = gl_WorkGroupID.x % blocks_m;
+    uint ir = gl_WorkGroupID.x % blocks_m;
     const uint ik = gl_WorkGroupID.x / blocks_m;
+#ifndef MUL_MAT_ID
+    if (MMQ_SWZ > 1 && gl_NumWorkGroups.x == blocks_m) {
+        const uint pid = gl_WorkGroupID.x + gl_WorkGroupID.y * blocks_m;
+        const uint per_group = MMQ_SWZ * blocks_m;
+        const uint first_n = (pid / per_group) * MMQ_SWZ;
+        const uint group_n = min(gl_NumWorkGroups.y - first_n, MMQ_SWZ);
+        const uint local_id = pid % per_group;
+        ic = first_n + local_id % group_n;
+        ir = local_id / group_n;
+    }
+#endif
 
     const uint WNITER = (WM * WN) / (WARP * TM * TN * WMITER);
     const uint WSUBM = WM / WMITER;
