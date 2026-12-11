@@ -95,7 +95,8 @@ layout (constant_id = 13) const uint MMQ_SWZ = 1;
 #include "mul_mmq_shmem_types.glsl"
 
 #ifdef MUL_MAT_ID
-#define BK_STEP 1
+layout (constant_id = 14) const uint MMQID_BK_STEP = 1;
+#define BK_STEP MMQID_BK_STEP
 #else
 #ifndef BK_STEP
 #define BK_STEP 4
