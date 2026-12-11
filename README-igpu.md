@@ -166,11 +166,10 @@ at 9-15 TOPS dense; the upstream int8 XMX shader gives wrong results or is slowe
   | Gemma-4 26B-A4B UD-IQ4_NL | 259.3 / 278.5 | **205.2** / 131.5 | 250.5 / 246.6 | **168.8** / 135.3 | 16.8 / 16.8 | 14.8 / 14.5 |
   | gpt-oss-20b UD-Q4_K_XL | 309.8 / 333.2 | 155.3 / **208.3** | 244.8 / **350.1** | - | 22.4 / 22.5 | **17.7** / 15.9 |
 
-  The flash attention shader slows down with depth because each workgroup of 4-16 query rows reads all of K and V
-  of its KV head, separately for each of the query heads that share it (GQA): at depth 8192 that is about 9 MB per
-  KV head, more than the cache (`mtl-attn.ps1`, head size 256 / 512: 0.33-0.63 TFLOPS per shape at depth 8192 vs 1.0-1.7 at depth 0). The KQ
-  matmul of `-fa 0` reads K once per 64 query columns. Older measurement, `mtl-fa-depth.ps1`, build a6e6b61, one run
-  each, t/s (fa0 f16 / fa1 f16 / fa1 q8_0):
+  The generic flash attention shader computes about 0.55-0.8 TFLOPS on this GPU at any depth, the f16 matmuls of
+  `-fa 0` about 1.5. At depth 0 flash attention still wins because it skips the masked half of a causal batch, which
+  `-fa 0` computes anyway; at depth 8192 almost nothing is masked (`mtl-attn.ps1`, see meteor-lake.md). Older
+  measurement, `mtl-fa-depth.ps1`, build a6e6b61, one run each, t/s (fa0 f16 / fa1 f16 / fa1 q8_0):
 
   | model | depth | pp512 | tg32 |
   |---|---|---|---|
