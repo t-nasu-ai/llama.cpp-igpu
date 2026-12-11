@@ -155,9 +155,22 @@ at 9-15 TOPS dense; the upstream int8 XMX shader gives wrong results or is slowe
   benchmarks. With them open, some runs of the 27B had every matmul about 3x slower (3.1-4.4 instead of 9-11 TFLOPS)
   while flash attention and the other ops kept their speed, pp2048 63.7 instead of 158 t/s; with 20 GB RAM free,
   none of 10 runs was slow. Likely the driver moving buffers in and out of the GPU's share (not checked directly).
-- Meteor Lake, flash attention: off (`-fa 0`, f16 cache) is faster for Qwen3.6 and Gemma-4 at every depth measured;
-  on for gpt-oss prefill. llama.cpp turns flash attention on by default, so pass `-fa 0` for the first two.
-  `mtl-fa-depth.ps1`, build a6e6b61, one run each, t/s (fa0 f16 / fa1 f16 / fa1 q8_0):
+- Meteor Lake, flash attention: for Qwen3.6 and Gemma-4 off (`-fa 0`, f16 cache) once the context is long (from
+  about 4k); with short context `-fa 1` is the same or up to 8% faster. gpt-oss: on. llama.cpp turns flash attention
+  on by default, so pass `-fa 0` for long prompts with the first two. `mtl-fa-check.ps1`, 21094e517, f16 cache,
+  `-r 1`, median of 3 alternating rounds, t/s `-fa 0` / `-fa 1`:
+
+  | model | pp512 | pp512 d8192 | pp2048 `-ub 2048` | pp2048 `-ub 2048` d8192 | tg128 | tg128 d8192 |
+  |---|---|---|---|---|---|---|
+  | Qwen3.6-35B-A3B UD-IQ3_S | 265.2 / 278.4 | **211.3** / 164.3 | 294.3 / **316.9** | **194.1** / 179.1 | 21.4 / 21.3 | 19.5 / 19.0 |
+  | Gemma-4 26B-A4B UD-IQ4_NL | 259.3 / 278.5 | **205.2** / 131.5 | 250.5 / 246.6 | **168.8** / 135.3 | 16.8 / 16.8 | 14.8 / 14.5 |
+  | gpt-oss-20b UD-Q4_K_XL | 309.8 / 333.2 | 155.3 / **208.3** | 244.8 / **350.1** | - | 22.4 / 22.5 | **17.7** / 15.9 |
+
+  The flash attention shader slows down with depth because each workgroup of 4-16 query rows reads all of K and V
+  of its KV head, separately for each of the query heads that share it (GQA): at depth 8192 that is about 9 MB per
+  KV head, more than the cache (`mtl-attn.ps1`, head size 256 / 512: 0.33-0.63 TFLOPS per shape at depth 8192 vs 1.0-1.7 at depth 0). The KQ
+  matmul of `-fa 0` reads K once per 64 query columns. Older measurement, `mtl-fa-depth.ps1`, build a6e6b61, one run
+  each, t/s (fa0 f16 / fa1 f16 / fa1 q8_0):
 
   | model | depth | pp512 | tg32 |
   |---|---|---|---|
