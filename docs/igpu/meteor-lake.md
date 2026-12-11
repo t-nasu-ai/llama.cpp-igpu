@@ -338,6 +338,42 @@ Tried, not changed:
 - The q8_0 decode at head size 512 reads 8 GB/s against 41 GB/s with f16 (K and V both slow). Gemma-4 tg32 at d8192
   costs 5% with a q8_0 cache (14.02 -> 13.29); not worked on.
 
+Attention breakdown (`mtl-attn.ps1`, 21094e517 with a perf logger probe that adds the SOFT_MAX shape; f16 cache,
+one run each, last graph; SOFT_MAX GB/s counts 8 bytes per element). FLASH_ATTN_EXT vs the f16 matmuls of `-fa 0`
+(KQ + KQV):
+
+| model | test | graph ms `-fa 0` / `-fa 1` | flash attention ms, TFLOPS | `-fa 0` matmuls ms, TFLOPS | SOFT_MAX ms (share), GB/s |
+|---|---|---|---|---|---|
+| Qwen3.6 (hs 256) | pp512 | 1906.8 / 2062.3 | 34.9, 1.23 | 27.9, 1.54 | 7.0 (0.4%), 53.6 |
+| | pp512 d8192 | 2503.3 / 3132.9 | 1252.4, 0.58 | 489.6, 1.49 | 95.9 (3.8%), 59.9 |
+| | pp2048 `-ub 2048` | 6950.0 / 6597.2 | 434.6, 1.58 | 440.8, 1.56 | 225.3 (3.2%), 24.6 |
+| Gemma-4 (hs 256 + 512) | pp512 | 1866.3 / 1833.4 | 109.7, 1.37 | 97.4, 1.54 | 16.2 (0.9%), 63.2 |
+| | pp512 d8192 | 2582.0 / 4663.9 | 2693.0, 0.39 | 666.4, 1.58 | 94.1 (3.6%), 57.2 |
+| | pp2048 `-ub 2048` | 8377.5 / 8135.6 | 1977.7, 1.22 | 1456.1, 1.65 | 580.2 (6.9%), 27.9 |
+| gpt-oss (hs 64) | pp512 | 1715.9 / 1554.9 | 93.8, 1.10 | 99.7, 1.03 | 52.2 (3.0%), 61.7 |
+| | pp512 d8192 | 3341.3 / 2603.5 | 1083.1, 0.88 | 1408.9, 0.67 | 460.7 (13.8%), 64.7 |
+| | pp2048 `-ub 2048` | 8301.0 / 6226.7 | 762.7, 2.16 | 1339.2, 1.23 | 2073.3 (25.0%), 24.9 |
+
+The flash attention shader is not slow at depth 0; it is slow at depth 8192. Each workgroup of 4-16 query rows reads
+all of K and V of its KV head, once per query head of the GQA group. At depth 8192 that is about 9 MB of K and V per
+KV head (hs 256), more than the cache; at 2048 it is 2 MB. Qwen3.6 at depth 8192 reads more than 10 GB of K and V per
+graph this way, which matches the 125 ms per call. The KQ matmul of `-fa 0` reads K once per 64 query columns.
+Pipeline stats: no spill in the flash attention (4422-5969 instructions) or soft_max (8381) pipelines.
+
+SOFT_MAX (tried, not changed). In the models it ran 53-65 GB/s (8 bytes per element) for rows of 512, 768, 1536,
+2304, 2560 and 8704 floats, but 9-34 GB/s for rows of 1024 (gpt-oss), 2048, 3072 and 4096 (`mtl-softmax-stride.ps1`).
+Starting each row at another column block (`softmax-rot-probe`, test-backend-ops SOFT_MAX 241/241) changed nothing
+except gpt-oss at 2048 (28 -> 33-40 GB/s). In test-backend-ops with the same shapes (`softmax-perf-cases`), SOFT_MAX ran
+61-67 GB/s (src + mask + dst) for most of them, in-place or not, also 2048 x 2048 x 16 (about 8 ms per call vs 22 ms
+in the model); 4096 x 4096 x 16 ran 54 (64 in-place) and 1024 x 1024 x 64 ran 38 GB/s (about 7 ms vs 46-60 ms in
+the model). So the shader is not the cause; it is
+something about running in the model graph (placement in a compute buffer of 1-4 GB, time of the KQ matmul counted
+to SOFT_MAX by the perf logger, or caches; not checked).
+
+-fa 0 vs -fa 1 again (`mtl-fa-check.ps1`, 21094e517, `-r 1`, median of 3 alternating rounds): see the table in
+README-igpu.md "Recommended settings". With short context `-fa 1` is the same or faster for all three models; at
+depth 8192 `-fa 0` stays ahead for Qwen3.6 (pp512 211.3 vs 164.3) and Gemma-4 (205.2 vs 131.5).
+
 ## Long context prefill on Meteor Lake (flash attention)
 
 Qwen3.6-35B-A3B UD-IQ3_S, pp512 at depth (`-d`), default `-ub 512`, 2 alternating runs (mean), build c271846 with a
