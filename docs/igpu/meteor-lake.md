@@ -354,10 +354,13 @@ one run each, last graph; SOFT_MAX GB/s counts 8 bytes per element). FLASH_ATTN_
 | | pp512 d8192 | 3341.3 / 2603.5 | 1083.1, 0.88 | 1408.9, 0.67 | 460.7 (13.8%), 64.7 |
 | | pp2048 `-ub 2048` | 8301.0 / 6226.7 | 762.7, 2.16 | 1339.2, 1.23 | 2073.3 (25.0%), 24.9 |
 
-The flash attention shader is not slow at depth 0; it is slow at depth 8192. Each workgroup of 4-16 query rows reads
-all of K and V of its KV head, once per query head of the GQA group. At depth 8192 that is about 9 MB of K and V per
-KV head (hs 256), more than the cache; at 2048 it is 2 MB. Qwen3.6 at depth 8192 reads more than 10 GB of K and V per
-graph this way, which matches the 125 ms per call. The KQ matmul of `-fa 0` reads K once per 64 query columns.
+The perf logger counts the flash attention FLOPs for the whole KV length. At depth 0 the causal mask hides about half
+of each batch and the shader skips those blocks (mask opt), so the real rate there is about half the printed one:
+Qwen3.6 pp512 1.23 -> about 0.62, pp2048 1.58 -> about 0.79; at depth 8192 about 97% is visible (0.58 -> 0.56). So the
+shader runs about 0.55-0.8 TFLOPS at every depth, and `-fa 0` (1.5 TFLOPS, computes the masked half too) only loses
+at depth 0 because it does twice the work there. Not memory traffic: the head size 256 tile with 4 rows was faster
+than 8 rows at KV 8192 (195 -> 121 ms per call, see the Xe-LPG prefill tiles), although 4 rows read K and V twice
+as often.
 Pipeline stats: no spill in the flash attention (4422-5969 instructions) or soft_max (8381) pipelines.
 
 SOFT_MAX (tried, not changed). In the models it ran 53-65 GB/s (8 bytes per element) for rows of 512, 768, 1536,
