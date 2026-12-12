@@ -23,7 +23,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Token generation with flash attention, Xe-LPG iGPU | the generic flash attention shader uses 256 threads per workgroup instead of 128 when it runs one token (also with GQA rows); head size 512 uses 512 threads and half the KV splits, and with 8 GQA rows row split 8 instead of 4 (row split 4 spilled registers). `GGML_VK_XE1_FA_DECODE_WG128=1` restores 128, `GGML_VK_XE1_FA_DECODE_RS4=1` row split 4 | measured on Meteor Lake |
 | Token generation with flash attention and a quantized K cache, Xe-LPG iGPU | head size 64 (gpt-oss: 8 query heads per KV head, tile of 4 rows) ran without GQA; a workgroup now takes 4 query heads of one KV head (GQA fold). f16 keeps GQA off (slower). `GGML_VK_XE1_FA_NO_GQA_FOLD=1` turns it off | measured on Meteor Lake |
 | Prefill, Xe-LPG iGPU, dense Q8_0 | the integer dot shader (`mul_mmq.comp`) sums all rows of the register tile word by word (independent DP4a chains side by side), then does each row's scale math (`MMQ_IL`); same sums, same order | measured on Meteor Lake |
-| Prefill, Xe-LPG iGPU, dense Q8_0 | the weights are converted to int8 rows + f32 scales, then a register matmul without shared memory (one lane per output row, activations spread with subgroup broadcasts, `mul_mmq_reg_q8_0.comp`) replaces MMQ: 2.1-2.3 -> 4.4-5.7 TOPS. `GGML_VK_MMQ_REG=0` turns it off | measured on Meteor Lake |
+| Prefill, Xe-LPG iGPU, dense Q8_0 | the weights are converted to int8 + f32 scales in groups of 16 rows, then a register matmul without shared memory (one lane per output row, activations spread with subgroup broadcasts, `mul_mmq_reg_q8_0.comp`) replaces MMQ: 2.1-2.3 -> 4.4-6.6 TOPS. `GGML_VK_MMQ_REG=0` turns it off | measured on Meteor Lake |
 | Prefill, Xe-LPG iGPU, dense integer dot matmul at large batches | each tile of A (weights) does 8 tiles of B one after another (`MMQ_SWZ`, `GGML_VK_MMQ_SWZ`), so the weights stay in cache at `-ub 2048` | measured on Meteor Lake |
 | Prefill, Xe-LPG iGPU, MoE K-quants and IQ1-IQ3 | the MoE integer dot matmul (MUL_MAT_ID) of these types runs with subgroup size 8 instead of 16, like the other MoE types; at 16 it spilled registers | measured on Meteor Lake |
 | Prefill, Xe-LPG iGPU, MoE Q2_K and Q3_K | the MoE integer dot matmul loads 2 K blocks per shared memory step (`MMQID_BK_STEP`, `GGML_VK_MMQID_BK`); Q2_K spill 864 -> 384 bytes | measured on Meteor Lake |
@@ -130,7 +130,7 @@ The charts and the upstream comparison above are from 2026-12-04. Changes since 
 | Lunar Lake | Gated DeltaNet reads v from a contiguous copy above 512 tokens per call | GATED_DELTA_NET per call at 1024 tokens: Qwen3.8-27B 23.4 -> 15.4 ms (graph -6.6%), Qwen3.6-35B-A3B 10.9 -> 8.9 ms (graph -4.4%); pp1024 Qwen3.6 658.4 -> 689.9 t/s |
 
 Where prefill time goes now: on Meteor Lake the matmuls are 72-92% of the GPU time, at 1.5-2.9 TOPS dense (Q8_0 now
-4.4-5.7) against a measured DP4a ceiling of about 10 TOPS in a Vulkan shader. On Lunar Lake every prefill matmul runs the f16 XMX shader
+4.4-6.6) against a measured DP4a ceiling of about 10 TOPS in a Vulkan shader. On Lunar Lake every prefill matmul runs the f16 XMX shader
 at 9-15 TOPS dense; the upstream int8 XMX shader gives wrong results or is slower there. Details in the pages below.
 
 ## Detailed pages

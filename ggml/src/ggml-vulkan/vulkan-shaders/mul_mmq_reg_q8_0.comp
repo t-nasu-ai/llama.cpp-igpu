@@ -8,7 +8,8 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 
 // Dense Q8_0 x Q8_1 matmul with the weights in registers, for GPUs without matrix cores (Xe-LPG).
-// The weights come as int8 rows and f32 scales (cvt_q8_0_w8.comp), so each lane reads 16 bytes at once.
+// The weights come as int8 values and f32 scales in groups of 16 rows (cvt_q8_0_w8.comp), so the 16 lanes of a
+// subgroup read 256 contiguous bytes at once.
 // One lane per output row: a subgroup of S lanes does S * RW rows and S * TT tokens. The Q8_1 values of the
 // token of each lane are spread over the subgroup with constant-index broadcasts. No shared memory, no barriers.
 
@@ -25,10 +26,10 @@ struct block_q8_1_x4_packed128 {
     ivec4 qs[8];
 };
 
-layout(binding = 0) readonly buffer A { uvec4 data_a4[]; };  // [M][K / 16]
+layout(binding = 0) readonly buffer A { uvec4 data_a4[]; };  // [M / 16][K / 32][2][16]
 layout(binding = 1) readonly buffer B { block_q8_1_x4_packed128 data_b[]; };
 layout(binding = 2) writeonly buffer D { float data_d[]; };
-layout(binding = 3) readonly buffer AD { float data_ad[]; }; // [M][K / 32]
+layout(binding = 3) readonly buffer AD { float data_ad[]; }; // [M / 16][K / 32][16]
 
 layout(push_constant) uniform parameter {
     uint M;
@@ -69,7 +70,7 @@ void main() {
         [[unroll]] for (uint h = 0; h < 2; h++) {
             int32_t wv[RW][4];
             [[unroll]] for (uint i = 0; i < RW; i++) {
-                const ivec4 w4 = ivec4(data_a4[(rows[i] * KB + kb) * 2 + h]);
+                const ivec4 w4 = ivec4(data_a4[((rows[i] / 16) * KB + kb) * 32 + h * 16 + rows[i] % 16]);
                 [[unroll]] for (uint v = 0; v < 4; v++) {
                     wv[i][v] = w4[v];
                 }
@@ -92,7 +93,7 @@ void main() {
             const uint ib = toks[t] * KB + kb;
             const float db = float(data_b[ib / 4].ds[ib % 4].x);
             [[unroll]] for (uint i = 0; i < RW; i++) {
-                const float da = data_ad[rows[i] * KB + kb];
+                const float da = data_ad[((rows[i] / 16) * KB + kb) * 16 + rows[i] % 16];
 #define SC(J) accf[i][t * S + J] += float(acci[i][t * S + J]) * da * subgroupBroadcast(db, J);
                 SC(0) SC(1) SC(2) SC(3) SC(4) SC(5) SC(6) SC(7)
 #if S >= 16
