@@ -251,6 +251,20 @@ none. Also new: no register matmul above 256 MB of converted weights (a Q8_0 out
 computed, e.g. Gemma 262144 x 2816 = 740 MB, stays on MMQ). test-backend-ops MUL_MAT q8_0 109/109 on Meteor Lake;
 lavapipe 112/112 with the edge cases, and 94/112 with a wrong row in the conversion.
 
+Conversion writes and kernel index (`mtl-mmq-reg-tile.ps1`). With the 16-row groups, a row's next block lands 512
+bytes further, so the conversion (one block per thread along the rows) wrote 16-byte pieces far apart. Now a
+workgroup converts 16 rows x 16 blocks: the rows' 544 bytes go to shared memory (16-byte loads when the blocks per
+row are a multiple of 8, else 4-byte loads; an odd number of blocks per row keeps the old conversion), and
+consecutive threads write consecutive 16 bytes. The kernel clamps to the last group of 16 rows instead of each row
+to M - 1, so the index is base + kb * 32 + h * 16 (the padding rows are read and not stored): the 64 B spill is
+gone, same instruction count. Gemma-4 dense q8_0 at `-ub 512` (perf logger, 2 rounds): 2,700 / 2,706 ms -> 2,493 /
+2,435 ms (4.93-4.94 -> 5.35-5.48 TOPS); without the conversion 1,942-1,967 ms, so the conversion went from about
+745 to about 510 ms per run. `-ub 2048` round 2 ran hot (graph 16 s for all settings); round 1: 2,250 -> 2,014 ms
+(5.92 -> 6.62 TOPS). test-backend-ops perf with the conversion: tiled conversion +1-15% on all 24 shapes, both
+changes -4 to +24%; kernel alone (index change) within noise. t/s within noise (pp512 343.3 -> 346.5, pp2048 321.8 -> 312.3). MUL_MAT q8_0 112/112 on
+Meteor Lake; lavapipe 115/115 (cases with 10 and 6 blocks per row added), broken loads in the tiled conversion fail
+10, wrong scales in the old one fail 3 (the odd block counts), a wrong kernel index fails 21.
+
 ## Token generation, Meteor Lake
 
 Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;

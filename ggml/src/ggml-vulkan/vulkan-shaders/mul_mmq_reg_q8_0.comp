@@ -44,9 +44,13 @@ void main() {
     const uint tok0 = gl_WorkGroupID.y * S * TT;
     const uint KB = p.K / 32;
 
-    uint rows[RW];
+    // groups of 16 rows, clamped to the last group; the padding rows of that group are read and not stored
+    uint ga[RW];
+    uint gd[RW];
     [[unroll]] for (uint i = 0; i < RW; i++) {
-        rows[i] = min(row0 + i * S + lane, p.M - 1);
+        const uint g = min(row0 / 16 + i, (p.M - 1) / 16);
+        ga[i] = g * (p.K / 32) * 32 + lane;
+        gd[i] = g * (p.K / 32) * 16 + lane;
     }
     uint toks[TT];
     [[unroll]] for (uint t = 0; t < TT; t++) {
@@ -70,7 +74,7 @@ void main() {
         [[unroll]] for (uint h = 0; h < 2; h++) {
             int32_t wv[RW][4];
             [[unroll]] for (uint i = 0; i < RW; i++) {
-                const ivec4 w4 = ivec4(data_a4[((rows[i] / 16) * KB + kb) * 32 + h * 16 + rows[i] % 16]);
+                const ivec4 w4 = ivec4(data_a4[ga[i] + kb * 32 + h * 16]);
                 [[unroll]] for (uint v = 0; v < 4; v++) {
                     wv[i][v] = w4[v];
                 }
@@ -93,7 +97,7 @@ void main() {
             const uint ib = toks[t] * KB + kb;
             const float db = float(data_b[ib / 4].ds[ib % 4].x);
             [[unroll]] for (uint i = 0; i < RW; i++) {
-                const float da = data_ad[((rows[i] / 16) * KB + kb) * 16 + rows[i] % 16];
+                const float da = data_ad[gd[i] + kb * 16];
 #define SC(J) accf[i][t * S + J] += float(acci[i][t * S + J]) * da * subgroupBroadcast(db, J);
                 SC(0) SC(1) SC(2) SC(3) SC(4) SC(5) SC(6) SC(7)
 #if S >= 16

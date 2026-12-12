@@ -906,6 +906,7 @@ struct vk_device_struct {
     // dense Q8_0 x Q8_1 matmul with the weights in registers (Xe-LPG), 1 or 4 subgroups per workgroup
     vk_pipeline pipeline_mmq_reg_q8_0[2];
     vk_pipeline pipeline_cvt_q8_0_w8;
+    vk_pipeline pipeline_cvt_q8_0_w8_tile;
     // MoE Q2_K x Q8_1 matmul with the weights in registers (Xe-LPG)
     vk_pipeline pipeline_mmq_reg_id_q2_k;
 
