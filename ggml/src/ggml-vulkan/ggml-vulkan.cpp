@@ -2099,7 +2099,7 @@ static bool ggml_vk_mmq_reg_enabled(const vk_device& device) {
 }
 
 // MoE Q2_K: register matmul (mul_mmq_reg_id.comp) instead of MMQ, the weights read in place.
-// Xe-LPG: on, Qwen3-Coder-30B-A3B q2_K MoE 1.7-2.1 -> 3.5-4.2 TOPS. GGML_VK_MMQID_REG=0/1 turns it off/on.
+// Xe-LPG: on, Qwen3-Coder-30B-A3B q2_K MoE 1.7-2.1 -> 4.0-4.5 TOPS. GGML_VK_MMQID_REG=0/1 turns it off/on.
 static bool ggml_vk_mmqid_reg_enabled(const vk_device& device) {
     if (!device->integer_dot_product || !device->subgroup_require_full_support ||
         device->subgroup_min_size > 16 || device->subgroup_max_size < 16) {
@@ -4568,7 +4568,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
     if (ggml_vk_mmqid_reg_enabled(device)) {
         // 1 row per lane, 16 rows (token, slot) per subgroup, 4 subgroups per workgroup
-        ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_id_q2_k, "mul_mmq_reg_id_q2_k", mul_mmq_reg_id_q2_k_len, mul_mmq_reg_id_q2_k_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), {64, 16, 1}, {64, 1}, 1, false, true, 16);
+        // 1 row per lane, 8 rows (token, slot) per tile, 4 subgroups per workgroup
+        ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_id_q2_k, "mul_mmq_reg_id_q2_k", mul_mmq_reg_id_q2_k_len, mul_mmq_reg_id_q2_k_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), {64, 8, 1}, {64, 1}, 1, false, true, 16);
     }
 #endif
 
@@ -9791,7 +9792,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
 
-    // MoE Q2_K: register matmul, tiles of 16 rows
+    // MoE Q2_K: register matmul, tiles of 8 rows
     if (ctx->device->pipeline_mmq_reg_id_q2_k && src0->type == GGML_TYPE_Q2_K && quantize_y && !qx_needs_dequant &&
         ggml_vk_dim01_contiguous(src0) && ne10 % 256 == 0 && ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ctx->device->pipeline_mmq_reg_id_q2_k;
