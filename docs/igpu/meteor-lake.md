@@ -109,6 +109,32 @@ BK 2 for the IQ types is slower, so only Q2_K / Q3_K. test-backend-ops MUL_MAT_I
 default, BK 2 and BK 4; on lavapipe (integer dot test hack) 293/293 with BK 1 / 2 / 4, and a broken A offset failed
 22 of 34 Q2_K / Q3_K tests with BK 2.
 
+MoE Q2_K register matmul (`mul_mmq_reg_id.comp`, December 2026, on by default on Xe-LPG, `GGML_VK_MMQID_REG=0`
+turns it off). The dense Q8_0 register kernel for MUL_MAT_ID: count_experts builds the row map with tiles of 16 rows
+(token, slot) of one expert, a subgroup of 16 lanes takes one tile, each lane holds the Q8_1 activations of one row
+and one output row of the expert, and the activations go over the subgroup with constant-index broadcasts. The
+weights are read in place (Q2_K: 84-byte blocks as uints, 21 loads per 256 values), not converted: at 512 tokens
+almost every expert is used, so a conversion would rewrite all expert weights per matmul (Qwen3-Coder: about 600 MB
+of int8 per layer). Scales and mins per 16 values stay integer, the per-16 sums of the activations for the mins are
+computed by the lane that owns the row and broadcast. Qwen3-Coder-30B-A3B UD-Q2_K_XL (gate/up are q2_K; down is
+q3_K and stays on MMQ), -fa 0, `mtl-moe-reg*.ps1`:
+
+| setting | q2_K TOPS `-ub 512` | q2_K TOPS `-ub 2048` | MUL_MAT_ID ms `-ub 512` | pp512 | pp2048 |
+|---|---|---|---|---|---|
+| MMQ | 1.65-1.71 | 2.05-2.12 | 8,795 / 9,038 | 281.9 | 213.8 |
+| 1 row per lane, 4 subgroups per workgroup | **3.46-3.52** | **4.18-4.22** | 5,875 / 5,902 | **354.6** (+26%) | **238.0** (+11%) |
+| 1 row, 1 subgroup | 2.29-3.00 | 2.05-2.09 | | 319.0 | 200.0 |
+| 2 rows per lane | 0.30-0.39 | 0.30-0.39 | | 108-113 | 85-101 |
+| 1 row, one block per iteration, not unrolled | 2.51-2.76 | 2.44-3.81 | | 301-317 | 216-233 |
+
+(pp median of 3 alternating rounds, `-ub` = p; TOPS from the perf logger, 2 rounds; the "1 row, 1 subgroup" and "2
+rows" rows from the first round on 7e0c68a2c, the rest on 6c9a165d5.) The unrolled kernel spills 896 B at 1 row and 6 KB at 2 rows (4730 and
+7141 instructions); the not unrolled one has no spill (879 instructions) and is still slower, so the spill is not
+what limits it. test-backend-ops perf, 128 experts / 8 used, q2_K 768 x 2048: 1.21 -> 2.93 TOPS at 512 tokens,
+1.82 -> 3.31 at 2048. test-backend-ops MUL_MAT_ID q2_K 17/17 with every setting on Meteor Lake (with 3 local cases:
+128 experts, broadcast b with M = 200, 300 tokens on 4 experts); on lavapipe (integer dot test hack, subgroup 16)
+17/17, and mins off by 10% failed 13 of 17.
+
 DP4a ceiling in a Vulkan shader (`dp4a-peak.ps1` with a test patch, not committed): a shader that runs independent
 DP4a accumulator chains in registers, dispatched with the op count of MUL_MAT 4096 x 512 x 14336. 4-32 chains per
 invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 required); with subgroup 32 it spills

@@ -26,6 +26,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Prefill, Xe-LPG iGPU, dense Q8_0 | the weights are converted to int8 + f32 scales in groups of 16 rows, then a register matmul without shared memory (one lane per output row, activations spread with subgroup broadcasts, `mul_mmq_reg_q8_0.comp`) replaces MMQ: 2.1-2.3 -> 4.4-6.6 TOPS. `GGML_VK_MMQ_REG=0` turns it off | measured on Meteor Lake |
 | Prefill, Xe-LPG iGPU, dense integer dot matmul at large batches | each tile of A (weights) does 8 tiles of B one after another (`MMQ_SWZ`, `GGML_VK_MMQ_SWZ`), so the weights stay in cache at `-ub 2048` | measured on Meteor Lake |
 | Prefill, Xe-LPG iGPU, MoE K-quants and IQ1-IQ3 | the MoE integer dot matmul (MUL_MAT_ID) of these types runs with subgroup size 8 instead of 16, like the other MoE types; at 16 it spilled registers | measured on Meteor Lake |
+| Prefill, Xe-LPG iGPU, MoE Q2_K | a register matmul for MUL_MAT_ID (`mul_mmq_reg_id.comp`): tiles of 16 rows of one expert per subgroup, the Q2_K weights read in place, activations spread with subgroup broadcasts; 1.7-2.1 -> 3.5-4.2 TOPS. `GGML_VK_MMQID_REG=0` turns it off | measured on Meteor Lake |
 | Prefill, Xe-LPG iGPU, MoE Q2_K and Q3_K | the MoE integer dot matmul loads 2 K blocks per shared memory step (`MMQID_BK_STEP`, `GGML_VK_MMQID_BK`); Q2_K spill 864 -> 384 bytes | measured on Meteor Lake |
 | Prefill, IQ1_S / IQ1_M | integer dot MMQ shaders (`8 * (grid + delta)` is an exact int8); UD-IQ2_XXS quants also contain many IQ1_S tensors | tests pass on Meteor Lake |
 | Qwen3.5/3.6 (Gated DeltaNet) | `gated_delta_net` variant that shares each token's k/q between 16 subgroups via shared memory (Intel only) | measured |
@@ -125,6 +126,7 @@ The charts and the upstream comparison above are from 2026-12-04. Changes since 
 | Meteor Lake | dense integer dot matmul does 8 tiles of B per tile of A | Gemma-4 26B-A4B pp2048 (`-ub 2048`, `-fa 0`) 219.5 -> 243.1 (+10.8%); pp512 unchanged |
 | Meteor Lake | MoE Q2_K / Q3_K with 2 K blocks per shared memory step | Qwen3-Coder-30B-A3B UD-Q2_K_XL pp512 272.7 -> 293.9 (+7.8%), pp2048 (`-ub 2048`) 209.6 -> 216.4 |
 | Meteor Lake | dense Q8_0 with the register matmul (weights converted to int8 rows first) instead of MMQ | Gemma-4 26B-A4B (`-ub` = p) pp512 265.3 -> 331.7 (+25%), pp1024 267.6 -> 349.0 (+30%), pp2048 236.7 -> 297.3 (+26%); tg128 unchanged |
+| Meteor Lake | MoE Q2_K with the register matmul instead of MMQ | Qwen3-Coder-30B-A3B UD-Q2_K_XL (`-ub` = p) pp512 281.9 -> 354.6 (+26%), pp2048 213.8 -> 238.0 (+11%) |
 | Lunar Lake | IQ3_S MoE mat-vec with 4 rows instead of 16 | tg128 Gemma-4 26B-A4B 23.29 -> 24.09, Qwen4-35B-A3B UD-IQ3_S 23.94 -> 24.31 |
 | Lunar Lake | dense 27B: keep `-ub 1024` (see Recommended settings) | Qwen3.8-27B pp2048 `-ub 1024` 185, `-ub 2048` 155 t/s |
 | Lunar Lake | Gated DeltaNet reads v from a contiguous copy above 512 tokens per call | GATED_DELTA_NET per call at 1024 tokens: Qwen3.8-27B 23.4 -> 15.4 ms (graph -6.6%), Qwen3.6-35B-A3B 10.9 -> 8.9 ms (graph -4.4%); pp1024 Qwen3.6 658.4 -> 689.9 t/s |
