@@ -135,6 +135,23 @@ what limits it. test-backend-ops perf, 128 experts / 8 used, q2_K 768 x 2048: 1.
 128 experts, broadcast b with M = 200, 300 tokens on 4 experts); on lavapipe (integer dot test hack, subgroup 16)
 17/17, and mins off by 10% failed 13 of 17.
 
+Tried for the MoE register matmul, not changed (Qwen3-Coder, `mtl-moe-q3k.ps1`, `mtl-moe-shmem.ps1`, perf logger 2
+rounds, pp median of 3):
+
+- Q3_K (down) on the register kernel: 110-byte blocks are only 2-byte aligned, read as 4 bytes from two uints;
+  value = qs bits | hmask bit << 2, dot - 4 * sum(a). 2.8 KB spill (about 3990 instructions), with hmask held per
+  256 values or reloaded per 32. q3_K 1.33-1.34 TOPS at `-ub 512` (MMQ 1.59-1.60), 1.81-1.82 at 2048 (MMQ
+  2.14-2.22); 1 subgroup per workgroup 0.58-0.83. pp512 347.0-350.0 vs 360.3, pp2048 243.5-245.5 vs 250.1.
+- Weights through shared memory: per 256 values the workgroup loads its 64 rows' blocks with consecutive threads on
+  consecutive words, then each lane reads its row from there (Q3_K with the 2-byte shift done in shared memory).
+  Spill 896 -> 1088 B (Q2_K), 2784 -> 5088 B (Q3_K). q2_K 3.39-3.69 -> 1.78-2.19 TOPS at `-ub 512`, 4.26-4.33 ->
+  2.12-2.53 at 2048; pp512 355.6 -> 312.4, pp2048 253.6 -> 223.2. Each lane's own row stays in the cache, so the
+  scattered 4-byte loads are not the limit here (unlike the 2-byte loads of dense Q8_0); the barriers, the shared
+  memory reads and the registers cost more.
+
+With the not unrolled variant (no spill, slower) this points at the arithmetic: at 1 row per lane each broadcast
+activation feeds one DP4a, and the scales and mins per 16 values add work per token.
+
 DP4a ceiling in a Vulkan shader (`dp4a-peak.ps1` with a test patch, not committed): a shader that runs independent
 DP4a accumulator chains in registers, dispatched with the op count of MUL_MAT 4096 x 512 x 14336. 4-32 chains per
 invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 required); with subgroup 32 it spills
