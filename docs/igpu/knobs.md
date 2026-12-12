@@ -31,6 +31,10 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
   Xe-LPG iGPUs only)
 - `GGML_VK_MMQ_SWZ=<g>`: tile order of the dense integer dot matmul: each tile of A (weights) does g tiles of B one
   after another; 1 is A tiles first, as upstream (default: 8 on Xe-LPG iGPUs, 1 elsewhere)
+- `GGML_VK_MMQ_REG=0` / `=1`: dense Q8_0 prefill with the register matmul (weights converted to int8 rows first) off /
+  on (default: on for Xe-LPG iGPUs only; needs integer dot and subgroup size 16)
+- `GGML_VK_MMQ_REG_WG4=<n>`: tokens from which the register matmul runs 4 subgroups per workgroup instead of 1
+  (default 1536)
 - `GGML_VK_SUBGROUP_OVERRIDE="matmul=16,!iq3_s_q8_1=8"`: subgroup size by pipeline name substring; `!` also replaces a
   size the backend already pins. Check results with `test-backend-ops` under the same setting.
 - `GGML_VK_XE_FA_NO_Q8_DECODE=1`: token generation with a q8_0 KV cache does not use the Intel flash attention decode kernels (old behavior)
