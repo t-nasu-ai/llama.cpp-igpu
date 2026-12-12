@@ -152,6 +152,17 @@ rounds, pp median of 3):
 With the not unrolled variant (no spill, slower) this points at the arithmetic: at 1 row per lane each broadcast
 activation feeds one DP4a, and the scales and mins per 16 values add work per token.
 
+Less work per token (`mtl-moe-fold.ps1`, now the default): tiles of 8 rows instead of 16 (an expert gets about 32
+rows at 512 tokens, its last tile was half empty on average and its rows computed twice), the unused rows of a tile
+skipped (`if (J < ne1)`, uniform per tile), and the Q2_K scales (0..15) multiplied into the packed 2-bit values (max
+45 per byte, no carry): one DP4a sum per 32 values instead of two halves times their scales. 4731 -> 2513
+instructions, 896 B -> no spill. q2_K at `-ub 512` (perf logger, round 2; round 1 of the old kernel ran cold at
+2.56): 3.55 -> 3.99 TOPS, 2,729 -> 2,429 ms; at 2048 4.01-4.11 -> 4.00-4.47; test-backend-ops perf 2.92 -> 3.16
+TOPS at 512 tokens, 3.38 -> 3.41 at 2048. t/s within noise (pp512 350.7 vs 345.5, pp2048 233.7 vs 242.3). Skipping
+alone added instructions (5148) and was slower; with 16-row tiles skip + fold had 352 B spill and 3.17-3.61 TOPS.
+2 rows per lane still spill (3 KB with 8-row tiles, 4.4 KB with 16) and drop to 0.4-1.2 TOPS. MUL_MAT_ID q2_K 17/17
+on Meteor Lake; lavapipe 17/17, the second half scaled by the first half's scale fails 13.
+
 DP4a ceiling in a Vulkan shader (`dp4a-peak.ps1` with a test patch, not committed): a shader that runs independent
 DP4a accumulator chains in registers, dispatched with the op count of MUL_MAT 4096 x 512 x 14336. 4-32 chains per
 invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 required); with subgroup 32 it spills
