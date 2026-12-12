@@ -2222,6 +2222,28 @@ static uint32_t ggml_vk_mmqid_bk_step(const vk_device& device, ggml_type type_a)
     return xe1 && (type_a == GGML_TYPE_Q2_K || type_a == GGML_TYPE_Q3_K) ? 2u : 1u;
 }
 
+// Dense Q8_0: register matmul (mul_mmq_reg_q8_0.comp) instead of MMQ, the weights converted to int8 rows first.
+// Xe-LPG: on, Gemma-4 26B-A4B q8_0 matmuls 2.1-2.3 -> 4.4-5.7 TOPS. GGML_VK_MMQ_REG=0/1 turns it off/on.
+static bool ggml_vk_mmq_reg_enabled(const vk_device& device) {
+    if (!device->integer_dot_product || !device->subgroup_require_full_support ||
+        device->subgroup_min_size > 16 || device->subgroup_max_size < 16) {
+        return false;
+    }
+    static const char * env = getenv("GGML_VK_MMQ_REG");
+    if (env) {
+        return atoi(env) != 0;
+    }
+    return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma;
+}
+
+// Tokens from which the register matmul uses 4 subgroups per workgroup (Xe-LPG: 1 is faster up to 1024 tokens,
+// 4 from 1536 for large matrices and at 2048).
+static uint32_t ggml_vk_mmq_reg_wg4(const vk_device& device) {
+    static const char * env = getenv("GGML_VK_MMQ_REG_WG4");
+    GGML_UNUSED(device);
+    return env ? (uint32_t) atoi(env) : 1536u;
+}
+
 static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
 
     // FLOAT_TYPE in the shader is float16_t with fp16 support, otherwise float.
@@ -4974,6 +4996,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             create_fp8_quantize(device->pipeline_quantize_f8_e4m3_bf16, "quantize_f8_e4m3_bf16", quantize_f8_e4m3_bf16_len, quantize_f8_e4m3_bf16_data);
         }
     }
+
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+    if (ggml_vk_mmq_reg_enabled(device)) {
+        // 2 rows per lane, 16 tokens per subgroup, 1 or 4 subgroups per workgroup
+        for (uint32_t i = 0; i < 2; i++) {
+            const uint32_t sgs = i == 0 ? 1 : 4;
+            ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_q8_0[i], i == 0 ? "mul_mmq_reg_q8_0_wg1" : "mul_mmq_reg_q8_0_wg4", mul_mmq_reg_q8_0_len, mul_mmq_reg_q8_0_data, "main", 4, 4 * sizeof(uint32_t), {32 * sgs, 16, 1}, {16 * sgs, 2, 1}, 1, false, true, 16);
+        }
+        ggml_vk_create_pipeline(device, device->pipeline_cvt_q8_0_w8, "cvt_q8_0_w8", cvt_q8_0_w8_len, cvt_q8_0_w8_data, "main", 3, sizeof(uint32_t), {256, 1, 1}, {}, 1);
+    }
+#endif
 
     for (uint32_t i = 0; i < p021_max_gqa_ratio; ++i) {
         if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
@@ -9249,9 +9282,28 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     GGML_ASSERT(!qx_needs_dequant || to_fp16_vk_0 != nullptr);  // NOLINT
     GGML_ASSERT(!qy_needs_dequant || to_fp16_vk_1 != nullptr);  // NOLINT
 
-    const uint32_t stream_k_slots_per_group = mmp_type_d == GGML_TYPE_BF16 ? 2 : 1;
-    const uint64_t stream_k_size = uint64_t(stream_k_groups) * stream_k_slots_per_group * pipeline->wg_denoms[0] * pipeline->wg_denoms[1] * sizeof(float);
-    const uint64_t split_k_size = stream_k_groups != 0 ? stream_k_size : (split_k > 1 ? sizeof(float) * d_ne * split_k : 0);
+    if (quantize_y) {
+        to_q8_1 = ggml_vk_get_quantize_pipeline(ctx, GGML_TYPE_Q8_1);
+    }
+
+    // dense Q8_0: weights converted to int8 rows + f32 scales in prealloc_x, then the register matmul
+    const uint64_t reg_q_sz = ggml_vk_align_size(ne01 * ne10, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+    const uint64_t reg_sz = reg_q_sz + ne01 * (ne10 / 32) * sizeof(float);
+    const bool use_reg = ctx->device->pipeline_mmq_reg_q8_0[0] && src0->type == GGML_TYPE_Q8_0 && quantize_y &&
+                         !qx_needs_dequant && src0->nb[1] == ggml_row_size(GGML_TYPE_Q8_0, ne10) &&
+                         ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
+                         ne11 >= 16 && ne10 % 32 == 0 && (ne01 * (ne10 / 32)) % 2 == 0 &&
+                         (vk_tensor_offset(src0) + src0->view_offs) % std::max<uint64_t>(16, ctx->device->properties.limits.minStorageBufferOffsetAlignment) == 0 &&
+                         stream_k_groups == 0 && !needs_64b_indexing &&
+                         reg_sz <= ctx->device->properties.limits.maxStorageBufferRange;
+    vk_pipeline reg_pipeline = use_reg ? ctx->device->pipeline_mmq_reg_q8_0[ne11 >= ggml_vk_mmq_reg_wg4(ctx->device) ? 1 : 0] : nullptr;
+
+    const uint64_t stream_k_size = stream_k_groups != 0 ? uint64_t(stream_k_groups) * pipeline->wg_denoms[0] * pipeline->wg_denoms[1] * sizeof(float) : 0;
+    const uint64_t split_k_size = use_reg ? 0 : stream_k_groups != 0 ? stream_k_size : (split_k > 1 ? d_sz * split_k : 0);
+    if (use_reg && ctx->prealloc_size_x < reg_sz) {
+        ctx->prealloc_size_x = reg_sz;
+        ggml_vk_preallocate_buffers(ctx, subctx);
+    }
     {
         if (
                 (qx_needs_dequant && x_sz > ctx->device->properties.limits.maxStorageBufferRange) ||
@@ -9279,8 +9331,15 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         if (qy_needs_dequant) {
             ggml_pipeline_request_descriptor_sets(ctx, to_fp16_vk_1, 1);
         }
-        if (quantize_y && !quantize_y_fp8) {
-            ggml_pipeline_request_descriptor_sets(ctx, to_quant, 1);
+        if (quantize_y) {
+            ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
+        }
+        if (stream_k_groups == 0 && split_k > 1 && !use_reg) {
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_matmul_split_k_reduce, 1);
+        }
+        if (use_reg) {
+            ggml_pipeline_request_descriptor_sets(ctx, reg_pipeline, 1);
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_cvt_q8_0_w8, 1);
         }
     }
 
@@ -9406,19 +9465,35 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     // compute
-    vk_matmul_scale scale_info;
-    if (dst->type == GGML_TYPE_BF16) {
-        scale_info = ggml_vk_matmul_scale_info(ctx, dst, dst->src[2]);
+    if (use_reg) {
+        if (ctx->prealloc_x_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+        const uint64_t nblk = ne01 * (ne10 / 32);
+        const uint64_t nwg = CEIL_DIV(nblk, 256);
+        const vk_subbuffer reg_q { ctx->prealloc_x, 0, reg_q_sz };
+        const vk_subbuffer reg_d { ctx->prealloc_x, reg_q_sz, reg_sz - reg_q_sz };
+        struct { uint32_t nb; } cpc = { (uint32_t)nblk };
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_cvt_q8_0_w8,
+            { vk_subbuffer{ d_X, x_buf_offset, x_range }, reg_q, reg_d }, cpc,
+            { (uint32_t)std::min<uint64_t>(nwg, 65535) * 256, (uint32_t)CEIL_DIV(nwg, 65535), 1 });
+        ggml_vk_sync_buffers(ctx, subctx);
+        struct { uint32_t M, N, K, stride_d; } pc = { (uint32_t)ne01, (uint32_t)ne11, (uint32_t)ne10, stride_d };
+        ggml_vk_dispatch_pipeline(ctx, subctx, reg_pipeline,
+            { reg_q, vk_subbuffer{ d_Y, y_buf_offset, y_range }, ggml_vk_subbuffer(ctx, d_D, d_buf_offset), reg_d },
+            pc, { (uint32_t)ne01, (uint32_t)ne11, 1 });
+        ctx->prealloc_x_need_sync = true;
+    } else {
+        ggml_vk_matmul(
+            ctx, subctx, pipeline,
+            { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
+            ggml_vk_subbuffer(ctx, d_D, d_buf_offset), { ctx->prealloc_split_k, 0, split_k_size },
+            ne01, ne11, ne10,
+            ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
+            split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
+            b_col_bytes, (uint64_t)dst->nb[1]
+        );  // NOLINT
     }
-    ggml_vk_matmul(
-        ctx, subctx, pipeline,
-        { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
-        { d_D, d_buf_offset, d_sz }, { ctx->prealloc_split_k, 0, split_k_size },
-        ne01, ne11, ne10,
-        quantize_y_fp8 ? src0->nb[1] / fp8_a_index_size : ne10, stride_y, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
-        split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
-        b_col_bytes, (uint64_t)dst->nb[1], dst->type, scale_info, fp8
-    );  // NOLINT
 
     // Apply the scales after combining the partial sums.
     if (quantize_y_fp8 && (split_k > 1 || stream_k_groups != 0)) {
