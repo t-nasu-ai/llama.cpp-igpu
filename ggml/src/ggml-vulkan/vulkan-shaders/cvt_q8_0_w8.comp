@@ -4,8 +4,10 @@
 
 // Q8_0 blocks to int8 values and f32 scales in groups of 16 rows, for mul_mmq_reg_q8_0:
 // values [M / 16][K / 32][2][16] uvec4, scales [M / 16][K / 32][16].
-// A workgroup copies the raw bytes of 256 blocks (8704 bytes) with 16-byte loads to shared memory,
-// then each thread unpacks one block. The blocks are contiguous and their count is even.
+// TILE: a workgroup converts 16 rows x 16 blocks, so consecutive threads write consecutive 16 bytes; needs an even
+// number of blocks per row (rows 4-byte aligned), 16-byte loads when it is a multiple of 8.
+// Otherwise a workgroup copies the raw bytes of 256 blocks (8704 bytes) with 16-byte loads to shared memory, then
+// each thread unpacks one block. The blocks are contiguous and their count is even.
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -17,7 +19,67 @@ layout(binding = 2) writeonly buffer WD { float data_wd[]; };
 layout(push_constant) uniform parameter {
     uint nb; // blocks
     uint kb; // blocks per row
+    uint m;  // rows
 } p;
+
+#ifdef TILE
+const uint TW = 16 * 34 / 4; // words per row of the tile
+
+shared uint sh[16 * TW];
+
+void main() {
+    const uint kb0 = gl_WorkGroupID.x * 16;
+    const uint r0 = gl_WorkGroupID.y * 16;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nkb = min(16, p.kb - kb0);
+
+    if (nkb == 16 && p.kb % 8 == 0) {
+        for (uint i = tid; i < 16 * TW / 4; i += 256) {
+            const uint rl = i / (TW / 4);
+            const uint c = i % (TW / 4);
+            const uint r = r0 + rl;
+            const uvec4 v = r < p.m ? data_a4[(r * p.kb + kb0) * 34 / 16 + c] : uvec4(0);
+            sh[rl * TW + c * 4 + 0] = v.x;
+            sh[rl * TW + c * 4 + 1] = v.y;
+            sh[rl * TW + c * 4 + 2] = v.z;
+            sh[rl * TW + c * 4 + 3] = v.w;
+        }
+    } else {
+        const uint nw = nkb * 34 / 4;
+        for (uint i = tid; i < 16 * TW; i += 256) {
+            const uint rl = i / TW;
+            const uint w = i % TW;
+            const uint r = r0 + rl;
+            sh[i] = (r < p.m && w < nw) ? data_a1[(r * p.kb + kb0) * 34 / 4 + w] : 0;
+        }
+    }
+    barrier();
+
+    const uint kl = tid / 16;
+    const uint rl = tid % 16;
+    if (kl >= nkb || r0 + rl >= p.m) {
+        return;
+    }
+    const uint base = rl * TW * 4 + kl * 34;
+    const uint d = (sh[base / 4] >> ((base & 2) * 8)) & 0xFFFF;
+    const uint q = base + 2;
+    const uint wq = q / 4;
+    uint o[8];
+    if ((q & 2) == 0) {
+        [[unroll]] for (uint v = 0; v < 8; v++) {
+            o[v] = sh[wq + v];
+        }
+    } else {
+        [[unroll]] for (uint v = 0; v < 8; v++) {
+            o[v] = (sh[wq + v] >> 16) | (sh[wq + v + 1] << 16);
+        }
+    }
+    const uint g = (r0 / 16) * p.kb + kb0 + kl;
+    data_w[g * 32 + rl] = uvec4(o[0], o[1], o[2], o[3]);
+    data_w[g * 32 + 16 + rl] = uvec4(o[4], o[5], o[6], o[7]);
+    data_wd[g * 16 + rl] = unpackHalf2x16(d).x;
+}
+#else
 
 const uint WORDS = 256 * 34 / 4;
 
@@ -69,3 +131,4 @@ void main() {
     data_w[g * 32 + 16 + row % 16] = uvec4(o[4], o[5], o[6], o[7]);
     data_wd[g * 16 + row % 16] = unpackHalf2x16(d).x;
 }
+#endif
