@@ -2078,6 +2078,20 @@ static bool ggml_vk_mmq_reg_enabled(const vk_device& device) {
     return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma;
 }
 
+// MoE Q2_K: register matmul (mul_mmq_reg_id.comp) instead of MMQ, the weights read in place.
+// Xe-LPG: on, Qwen3-Coder-30B-A3B q2_K MoE 1.7-2.1 -> 3.5-4.2 TOPS. GGML_VK_MMQID_REG=0/1 turns it off/on.
+static bool ggml_vk_mmqid_reg_enabled(const vk_device& device) {
+    if (!device->integer_dot_product || !device->subgroup_require_full_support ||
+        device->subgroup_min_size > 16 || device->subgroup_max_size < 16) {
+        return false;
+    }
+    static const char * env = getenv("GGML_VK_MMQID_REG");
+    if (env) {
+        return atoi(env) != 0;
+    }
+    return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma;
+}
+
 // Tokens from which the register matmul uses 4 subgroups per workgroup (Xe-LPG: 1 is faster up to 1024 tokens,
 // 4 from 1536 for large matrices and at 2048).
 static uint32_t ggml_vk_mmq_reg_wg4(const vk_device& device) {
@@ -4428,6 +4442,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_q8_0[i], i == 0 ? "mul_mmq_reg_q8_0_wg1" : "mul_mmq_reg_q8_0_wg4", mul_mmq_reg_q8_0_len, mul_mmq_reg_q8_0_data, "main", 4, 4 * sizeof(uint32_t), {32 * sgs, 16, 1}, {16 * sgs, 2, 1}, 1, false, true, 16);
         }
         ggml_vk_create_pipeline(device, device->pipeline_cvt_q8_0_w8, "cvt_q8_0_w8", cvt_q8_0_w8_len, cvt_q8_0_w8_data, "main", 3, 2 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
+    }
+    if (ggml_vk_mmqid_reg_enabled(device)) {
+        // 1 row per lane, 16 rows (token, slot) per subgroup, 4 subgroups per workgroup
+        ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_id_q2_k, "mul_mmq_reg_id_q2_k", mul_mmq_reg_id_q2_k_len, mul_mmq_reg_id_q2_k_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), {64, 16, 1}, {64, 1}, 1, false, true, 16);
     }
 #endif
 
@@ -9604,6 +9622,12 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     const bool aligned = !quantize_y && ne10 == kpad && ne01 > 8 && nei1 > 8;
 
     vk_pipeline pipeline = ggml_vk_guess_matmul_pipeline_map(ctx, *mmp_map, ne01, nei1, aligned, true);
+
+    // MoE Q2_K: register matmul, tiles of 16 rows
+    if (ctx->device->pipeline_mmq_reg_id_q2_k && src0->type == GGML_TYPE_Q2_K && quantize_y && !qx_needs_dequant &&
+        ggml_vk_dim01_contiguous(src0) && ne10 % 256 == 0 && ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange) {
+        pipeline = ctx->device->pipeline_mmq_reg_id_q2_k;
+    }
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
