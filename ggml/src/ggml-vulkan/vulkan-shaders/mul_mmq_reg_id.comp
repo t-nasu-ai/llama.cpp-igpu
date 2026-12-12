@@ -1,0 +1,167 @@
+#version 450
+
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// MoE (MUL_MAT_ID) Q2_K x Q8_1 matmul with the weights in registers, for GPUs without matrix cores (Xe-LPG).
+// The row map of count_experts has tiles of 16 rows (token, slot) of one expert; a subgroup of 16 lanes takes one
+// tile, each lane holds the activations of one row and RW output rows of the expert's weights, read in place
+// (Q2_K is 84 bytes, read as uints, no conversion). The activations go over the subgroup with constant-index
+// broadcasts. Xe-LPG: RW 1 (896 B spill, still the fastest); RW 2 spills 6 KB.
+
+#define S 16
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 1) const uint RW = 1;
+
+struct block_q8_1_x4_packed128 {
+    f16vec2 ds[4];
+    ivec4 qs[8];
+};
+
+layout(binding = 0) readonly buffer A { uint data_a[]; };
+layout(binding = 1) readonly buffer B { block_q8_1_x4_packed128 data_b[]; };
+layout(binding = 2) writeonly buffer D { float data_d[]; };
+layout(binding = 3) readonly buffer IDS { int data_ids[]; };
+layout(binding = 4) readonly buffer RowMap { uint data_row_map[]; };
+
+layout(push_constant) uniform parameter {
+    uint M;
+    uint N;
+    uint K;
+    uint stride_a;
+    uint stride_b;
+    uint stride_d;
+    uint batch_stride_a;
+    uint batch_stride_b;
+    uint batch_stride_d;
+    uint nei0;
+    uint nei1;
+    uint nbi1;
+    uint ne11;
+    uint n_experts;
+    uint row_ids_offset;
+} p;
+
+#define A_BLOCK_UINTS 21 // block_q2_K: scales[16], qs[64], d, dmin
+
+void main() {
+    const uint tile_idx = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
+    if (tile_idx >= data_row_map[0]) {
+        return;
+    }
+    const uint expert = data_row_map[1 + 2 * tile_idx];
+    const uint ne1 = data_row_map[2 + 2 * tile_idx];
+    const uint lane = gl_SubgroupInvocationID;
+    const uint row0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * S * RW;
+    if (row0 >= p.M) {
+        return;
+    }
+
+    const uint packed_row = data_row_map[p.row_ids_offset + tile_idx * S + min(lane, ne1 - 1)];
+    const uint slot = packed_row & 0xFFFF;
+    const uint tok = packed_row >> 16;
+    const uint b_ib = (tok * p.batch_stride_b + (slot % p.ne11) * p.stride_b) / 32;
+    const uint d_off = tok * p.batch_stride_d + slot * p.stride_d;
+
+    uint a_base[RW];
+    [[unroll]] for (uint i = 0; i < RW; i++) {
+        const uint row = min(row0 + i * S + lane, p.M - 1);
+        a_base[i] = (expert * p.batch_stride_a + row * p.stride_a) / 256 * A_BLOCK_UINTS;
+    }
+
+    float accf[RW][S];
+    [[unroll]] for (uint i = 0; i < RW; i++) {
+        [[unroll]] for (uint j = 0; j < S; j++) {
+            accf[i][j] = 0.0;
+        }
+    }
+
+    const uint KB256 = p.K / 256;
+    for (uint kq = 0; kq < KB256; kq++) {
+        uvec4 sc[RW];
+        vec2 dm[RW];
+        [[unroll]] for (uint i = 0; i < RW; i++) {
+            const uint a = a_base[i] + kq * A_BLOCK_UINTS;
+            sc[i] = uvec4(data_a[a], data_a[a + 1], data_a[a + 2], data_a[a + 3]);
+            dm[i] = unpackHalf2x16(data_a[a + 20]);
+        }
+        [[unroll]] for (uint n = 0; n < 2; n++) {
+            uint q[RW][8];
+            [[unroll]] for (uint i = 0; i < RW; i++) {
+                const uint a = a_base[i] + kq * A_BLOCK_UINTS + 4 + n * 8;
+                [[unroll]] for (uint v = 0; v < 8; v++) {
+                    q[i][v] = data_a[a + v];
+                }
+            }
+            [[unroll]] for (uint s = 0; s < 4; s++) {
+                const uint ib = b_ib + kq * 8 + n * 4 + s;
+                const ivec4 av0 = data_b[ib / 4].qs[(ib % 4) * 2];
+                const ivec4 av1 = data_b[ib / 4].qs[(ib % 4) * 2 + 1];
+                const float db = float(data_b[ib / 4].ds[ib % 4].x);
+                int sa0 = 0;
+                int sa1 = 0;
+                [[unroll]] for (uint v = 0; v < 4; v++) {
+                    sa0 = dotPacked4x8AccSatEXT(av0[v], 0x01010101, sa0);
+                    sa1 = dotPacked4x8AccSatEXT(av1[v], 0x01010101, sa1);
+                }
+
+                // scales and mins of the two 16-value halves: bytes n*8 + 2s and n*8 + 2s + 1
+                int w0[RW][4];
+                int w1[RW][4];
+                int sc0[RW], sc1[RW], m0[RW], m1[RW];
+                [[unroll]] for (uint i = 0; i < RW; i++) {
+                    const uint sw = (sc[i][n * 2 + s / 2] >> (16 * (s % 2))) & 0xFFFF;
+                    sc0[i] = int(sw & 0xF);
+                    m0[i] = int((sw >> 4) & 0xF);
+                    sc1[i] = int((sw >> 8) & 0xF);
+                    m1[i] = int((sw >> 12) & 0xF);
+                    [[unroll]] for (uint v = 0; v < 4; v++) {
+                        w0[i][v] = int((q[i][v] >> (2 * s)) & 0x03030303);
+                        w1[i][v] = int((q[i][v + 4] >> (2 * s)) & 0x03030303);
+                    }
+                }
+
+#define TOK(J) { \
+                    const float dbj = subgroupBroadcast(db, J); \
+                    const int sa0j = subgroupBroadcast(sa0, J); \
+                    const int sa1j = subgroupBroadcast(sa1, J); \
+                    int t0[RW]; int t1[RW]; \
+                    [[unroll]] for (uint i = 0; i < RW; i++) { t0[i] = 0; t1[i] = 0; } \
+                    [[unroll]] for (uint v = 0; v < 4; v++) { \
+                        const int b0 = subgroupBroadcast(av0[v], J); \
+                        const int b1 = subgroupBroadcast(av1[v], J); \
+                        [[unroll]] for (uint i = 0; i < RW; i++) { \
+                            t0[i] = dotPacked4x8AccSatEXT(w0[i][v], b0, t0[i]); \
+                            t1[i] = dotPacked4x8AccSatEXT(w1[i][v], b1, t1[i]); \
+                        } \
+                    } \
+                    [[unroll]] for (uint i = 0; i < RW; i++) { \
+                        accf[i][J] += dbj * (dm[i].x * float(sc0[i] * t0[i] + sc1[i] * t1[i]) - \
+                                             dm[i].y * float(m0[i] * sa0j + m1[i] * sa1j)); \
+                    } \
+                }
+                TOK(0) TOK(1) TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7)
+                TOK(8) TOK(9) TOK(10) TOK(11) TOK(12) TOK(13) TOK(14) TOK(15)
+#undef TOK
+            }
+        }
+    }
+
+#define STORE(J) if (J < ne1) { \
+        const uint dj = subgroupBroadcast(d_off, J); \
+        [[unroll]] for (uint i = 0; i < RW; i++) { \
+            const uint row = row0 + i * S + lane; \
+            if (row < p.M) { \
+                data_d[dj + row] = accf[i][J]; \
+            } \
+        } \
+    }
+    STORE(0) STORE(1) STORE(2) STORE(3) STORE(4) STORE(5) STORE(6) STORE(7)
+    STORE(8) STORE(9) STORE(10) STORE(11) STORE(12) STORE(13) STORE(14) STORE(15)
+#undef STORE
+}

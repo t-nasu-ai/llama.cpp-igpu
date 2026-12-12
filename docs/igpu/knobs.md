@@ -27,6 +27,8 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
   Xe-LPG iGPUs, 16 elsewhere)
 - `GGML_VK_MMQID_BK=<n>`: K blocks per shared memory load (BK_STEP) of the MoE integer dot matmul, for all types
   (default: 2 for Q2_K / Q3_K on Xe-LPG iGPUs, 1 otherwise)
+- `GGML_VK_MMQID_REG=0` / `=1`: MoE Q2_K prefill with the register matmul (weights read in place) off / on (default:
+  on for Xe-LPG iGPUs only; needs integer dot and subgroup size 16)
 - `GGML_VK_MMQ_IL=0` / `=1`: interleaved DP4a chains in the dense Q8_0 integer dot matmul off / on (default: on for
   Xe-LPG iGPUs only)
 - `GGML_VK_MMQ_SWZ=<g>`: tile order of the dense integer dot matmul: each tile of A (weights) does g tiles of B one
