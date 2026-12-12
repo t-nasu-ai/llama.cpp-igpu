@@ -2065,7 +2065,7 @@ static uint32_t ggml_vk_mmqid_bk_step(const vk_device& device, ggml_type type_a)
 }
 
 // Dense Q8_0: register matmul (mul_mmq_reg_q8_0.comp) instead of MMQ, the weights converted to int8 rows first.
-// Xe-LPG: on, Gemma-4 26B-A4B q8_0 matmuls 2.1-2.3 -> 4.4-5.7 TOPS. GGML_VK_MMQ_REG=0/1 turns it off/on.
+// Xe-LPG: on, Gemma-4 26B-A4B q8_0 matmuls 2.1-2.3 -> 4.4-6.6 TOPS. GGML_VK_MMQ_REG=0/1 turns it off/on.
 static bool ggml_vk_mmq_reg_enabled(const vk_device& device) {
     if (!device->integer_dot_product || !device->subgroup_require_full_support ||
         device->subgroup_min_size > 16 || device->subgroup_max_size < 16) {
@@ -4427,7 +4427,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const uint32_t sgs = i == 0 ? 1 : 4;
             ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_q8_0[i], i == 0 ? "mul_mmq_reg_q8_0_wg1" : "mul_mmq_reg_q8_0_wg4", mul_mmq_reg_q8_0_len, mul_mmq_reg_q8_0_data, "main", 4, 4 * sizeof(uint32_t), {32 * sgs, 16, 1}, {16 * sgs, 2, 1}, 1, false, true, 16);
         }
-        ggml_vk_create_pipeline(device, device->pipeline_cvt_q8_0_w8, "cvt_q8_0_w8", cvt_q8_0_w8_len, cvt_q8_0_w8_data, "main", 3, sizeof(uint32_t), {256, 1, 1}, {}, 1);
+        ggml_vk_create_pipeline(device, device->pipeline_cvt_q8_0_w8, "cvt_q8_0_w8", cvt_q8_0_w8_len, cvt_q8_0_w8_data, "main", 3, 2 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
     }
 #endif
 
@@ -8318,15 +8318,17 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     }
 
     // dense Q8_0: weights converted to int8 rows + f32 scales in prealloc_x, then the register matmul
-    const uint64_t reg_q_sz = ggml_vk_align_size(ne01 * ne10, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
-    const uint64_t reg_sz = reg_q_sz + ne01 * (ne10 / 32) * sizeof(float);
+    // converted weights in groups of 16 rows (rows padded to 16); not above 256 MB (e.g. an output layer for all logits)
+    const uint64_t reg_rows = ggml_vk_align_size(ne01, 16);
+    const uint64_t reg_q_sz = ggml_vk_align_size(reg_rows * ne10, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+    const uint64_t reg_sz = reg_q_sz + reg_rows * (ne10 / 32) * sizeof(float);
     const bool use_reg = ctx->device->pipeline_mmq_reg_q8_0[0] && src0->type == GGML_TYPE_Q8_0 && quantize_y &&
                          !qx_needs_dequant && src0->nb[1] == ggml_row_size(GGML_TYPE_Q8_0, ne10) &&
                          ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
                          ne11 >= 16 && ne10 % 32 == 0 && (ne01 * (ne10 / 32)) % 2 == 0 &&
                          (vk_tensor_offset(src0) + src0->view_offs) % std::max<uint64_t>(16, ctx->device->properties.limits.minStorageBufferOffsetAlignment) == 0 &&
                          stream_k_groups == 0 && !needs_64b_indexing &&
-                         reg_sz <= ctx->device->properties.limits.maxStorageBufferRange;
+                         reg_sz <= std::min<uint64_t>(256ull << 20, ctx->device->properties.limits.maxStorageBufferRange);
     vk_pipeline reg_pipeline = use_reg ? ctx->device->pipeline_mmq_reg_q8_0[ne11 >= ggml_vk_mmq_reg_wg4(ctx->device) ? 1 : 0] : nullptr;
 
     const uint64_t stream_k_size = stream_k_groups != 0 ? uint64_t(stream_k_groups) * pipeline->wg_denoms[0] * pipeline->wg_denoms[1] * sizeof(float) : 0;
@@ -8482,7 +8484,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         const uint64_t nwg = CEIL_DIV(nblk, 256);
         const vk_subbuffer reg_q { ctx->prealloc_x, 0, reg_q_sz };
         const vk_subbuffer reg_d { ctx->prealloc_x, reg_q_sz, reg_sz - reg_q_sz };
-        struct { uint32_t nb; } cpc = { (uint32_t)nblk };
+        struct { uint32_t nb, kb; } cpc = { (uint32_t)nblk, (uint32_t)(ne10 / 32) };
         ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_cvt_q8_0_w8,
             { vk_subbuffer{ d_X, x_buf_offset, x_range }, reg_q, reg_d }, cpc,
             { (uint32_t)std::min<uint64_t>(nwg, 65535) * 256, (uint32_t)CEIL_DIV(nwg, 65535), 1 });

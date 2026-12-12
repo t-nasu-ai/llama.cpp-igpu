@@ -2,7 +2,8 @@
 
 #extension GL_EXT_control_flow_attributes : require
 
-// Q8_0 blocks to int8 rows (8 uints per block) and f32 scales, for mul_mmq_reg_q8_0.
+// Q8_0 blocks to int8 values and f32 scales in groups of 16 rows, for mul_mmq_reg_q8_0:
+// values [M / 16][K / 32][2][16] uvec4, scales [M / 16][K / 32][16].
 // A workgroup copies the raw bytes of 256 blocks (8704 bytes) with 16-byte loads to shared memory,
 // then each thread unpacks one block. The blocks are contiguous and their count is even.
 
@@ -15,6 +16,7 @@ layout(binding = 2) writeonly buffer WD { float data_wd[]; };
 
 layout(push_constant) uniform parameter {
     uint nb; // blocks
+    uint kb; // blocks per row
 } p;
 
 const uint WORDS = 256 * 34 / 4;
@@ -61,7 +63,9 @@ void main() {
             o[v] = (sh[wq + v] >> 16) | (sh[wq + v + 1] << 16);
         }
     }
-    data_w[b * 2 + 0] = uvec4(o[0], o[1], o[2], o[3]);
-    data_w[b * 2 + 1] = uvec4(o[4], o[5], o[6], o[7]);
-    data_wd[b] = unpackHalf2x16(d).x;
+    const uint row = b / p.kb;
+    const uint g = (row / 16) * p.kb + b % p.kb;
+    data_w[g * 32 + row % 16] = uvec4(o[0], o[1], o[2], o[3]);
+    data_w[g * 32 + 16 + row % 16] = uvec4(o[4], o[5], o[6], o[7]);
+    data_wd[g * 16 + row % 16] = unpackHalf2x16(d).x;
 }

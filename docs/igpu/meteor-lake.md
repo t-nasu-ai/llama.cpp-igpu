@@ -213,6 +213,18 @@ On lavapipe (integer dot test hack, `LP_NATIVE_VECTOR_WIDTH=512` for subgroup 16
 (N 17 / 45 / 1040, odd block counts, row views) 112/112; scales off by 10% in the conversion failed 18 of
 112 (the cases that take this path), a wrong broadcast index in the kernel failed 14 of 107.
 
+Weight layout and rows per lane (`mtl-mmq-reg-il.ps1`). The conversion first wrote one row after the other, so the 16
+lanes of a load read 16 places K bytes apart. Now it writes groups of 16 rows (`[M/16][K/32][2][16]` uvec4, scales
+`[M/16][K/32][16]`): one load of a subgroup reads 256 contiguous bytes. It costs nothing, the conversion runs anyway.
+Gemma-4 q8_0 TOPS (perf logger, 2 rounds): `-ub 512` 4.11 / 4.56 -> 4.35 / 4.78, `-ub 2048` 5.38 / 5.56 -> 6.37 /
+6.64, graph at 2048 13.27 -> 12.71-12.88 s. t/s within noise (pp512 325.0 -> 330.8, pp2048 300.5 -> 300.1).
+test-backend-ops perf without the conversion: up to 7.3-7.9 TOPS (was 4.6-7.4), above `w8gemm`; with it 5.8-6.3 at
+1536 / 2048 tokens (was 4.0-5.1). 2 rows per lane stays: 1 row is slower everywhere (Gemma 3.7-5.0 TOPS, 192 B
+spill), 4 rows spill 1.9-2.4 KB and drop to 1-4 TOPS. The grouped layout has a 64 B spill at 2 rows, the row layout
+none. Also new: no register matmul above 256 MB of converted weights (a Q8_0 output layer when all logits are
+computed, e.g. Gemma 262144 x 2816 = 740 MB, stays on MMQ). test-backend-ops MUL_MAT q8_0 109/109 on Meteor Lake;
+lavapipe 112/112 with the edge cases, and 94/112 with a wrong row in the conversion.
+
 ## Token generation, Meteor Lake
 
 Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;
