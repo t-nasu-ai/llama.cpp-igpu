@@ -1,0 +1,67 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// Q8_0 blocks to int8 rows (8 uints per block) and f32 scales, for mul_mmq_reg_q8_0.
+// A workgroup copies the raw bytes of 256 blocks (8704 bytes) with 16-byte loads to shared memory,
+// then each thread unpacks one block. The blocks are contiguous and their count is even.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A4 { uvec4 data_a4[]; };
+layout(binding = 0) readonly buffer A1 { uint data_a1[]; };
+layout(binding = 1) writeonly buffer W { uvec4 data_w[]; };
+layout(binding = 2) writeonly buffer WD { float data_wd[]; };
+
+layout(push_constant) uniform parameter {
+    uint nb; // blocks
+} p;
+
+const uint WORDS = 256 * 34 / 4;
+
+shared uint sh[WORDS];
+
+void main() {
+    const uint wg = gl_WorkGroupID.x + gl_WorkGroupID.y * 65535;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nw = p.nb * 34 / 4;
+    const uint w0 = wg * WORDS;
+
+    for (uint i = tid; i < WORDS / 4; i += 256) {
+        const uint w = w0 + i * 4;
+        if (w + 4 <= nw) {
+            const uvec4 v = data_a4[w / 4];
+            sh[i * 4 + 0] = v.x;
+            sh[i * 4 + 1] = v.y;
+            sh[i * 4 + 2] = v.z;
+            sh[i * 4 + 3] = v.w;
+        } else {
+            [[unroll]] for (uint j = 0; j < 4; j++) {
+                sh[i * 4 + j] = w + j < nw ? data_a1[w + j] : 0;
+            }
+        }
+    }
+    barrier();
+
+    const uint b = wg * 256 + tid;
+    if (b >= p.nb) {
+        return;
+    }
+    const uint base = tid * 34;
+    const uint d = (sh[base / 4] >> ((base & 2) * 8)) & 0xFFFF;
+    const uint q = base + 2;
+    const uint wq = q / 4;
+    uint o[8];
+    if ((q & 2) == 0) {
+        [[unroll]] for (uint v = 0; v < 8; v++) {
+            o[v] = sh[wq + v];
+        }
+    } else {
+        [[unroll]] for (uint v = 0; v < 8; v++) {
+            o[v] = (sh[wq + v] >> 16) | (sh[wq + v + 1] << 16);
+        }
+    }
+    data_w[b * 2 + 0] = uvec4(o[0], o[1], o[2], o[3]);
+    data_w[b * 2 + 1] = uvec4(o[4], o[5], o[6], o[7]);
+    data_wd[b] = unpackHalf2x16(d).x;
+}
