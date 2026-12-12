@@ -169,6 +169,50 @@ round was slower for every g), but in the second round dense q8_0 at `-ub 2048` 
 this does not touch. test-backend-ops MUL_MAT 826/826 on Meteor Lake with g = 8 and g = 3; on lavapipe (coopmat off,
 integer dot test hack) 539/539 with g = 1, 3, 8, and a broken column index failed 11 tests with g = 3.
 
+Dense Q8_0 register matmul (`mul_mmq_reg_q8_0.comp`, on by default on Xe-LPG). The `w8gemm` kernel above in the
+backend: one lane per output row, 2 rows per lane, 16 tokens per subgroup (subgroup 16), the Q8_1 activations
+(x4 layout) spread with constant-index `subgroupBroadcast`, no shared memory. Gemma-4 26B-A4B UD-IQ4_NL keeps its
+dense layers in Q8_0. Three rounds (`mtl-mmq-reg*.ps1`, -fa 0, perf logger TOPS of all dense q8_0 matmuls):
+
+- Reading the Q8_0 blocks directly (34 bytes, so 2-byte loads): 2.0-2.5 TOPS, the same as MMQ (pp512 261.6 vs
+  260.3, pp2048 247.1 vs 235.7); 4 subgroups per workgroup 1.2-1.4. 919-1002 instructions, no spill.
+- Weights first converted to int8 rows + f32 scales, the kernel reads 16 bytes at once: 4.3-4.5 TOPS at `-ub 512`
+  including the conversion (MMQ 2.2), pp512 241.9 -> 329.2, pp2048 226.6 -> 295.3. 862-885 instructions, no spill.
+  So the loads, not the instruction count, held the first version back.
+- The conversion (`cvt_q8_0_w8.comp`) then had the same problem; it now copies the raw bytes of 256 blocks with
+  16-byte loads to shared memory and unpacks from there. With `GGML_VK_MMQ_REG_NOCVT` (probe, not committed: skips
+  the conversion, timing only) the conversion is 220-260 us per call for a 2048 x 2816 matrix (12.6 MB read and
+  written, about 50 GB/s): 15-18% of the q8_0 time at `-ub 512`, about 8% at 1024, 0-5% at 2048; about 4% of the
+  graph at `-ub 512`. Keeping a converted copy of the weights (twice the Q8_0 memory) would save at most that, not done.
+
+Final round (`mtl-mmq-reg3.ps1`, 6b0c68ad7 + the change), Gemma-4 q8_0 TOPS per graph (2 rounds):
+
+| `-ub` | MMQ | 1 subgroup per workgroup | 4 subgroups | no conversion (1 subgroup at 512, 4 above) |
+|---|---|---|---|---|
+| 512 | 2.13-2.14 | 4.44-4.64 | 3.79-3.85 | 5.20-5.68 |
+| 1024 | 2.26-2.28 | 5.34-5.42 | 5.13 | 5.57 |
+| 2048 | 2.21-2.30 | 4.21-4.70 | 5.44-5.68 | 5.38-5.77 |
+
+t/s, median of 3 alternating rounds (`-r 2`, `-ub` = p):
+
+| setting | pp512 | pp1024 | pp2048 | tg128 |
+|---|---|---|---|---|
+| MMQ (`GGML_VK_MMQ_REG=0`) | 265.3 [268.9, 265.3, 253.6] | 267.6 [267.6, 270.7, 259.6] | 236.7 [236.7, 238.3, 228.6] | 16.3 |
+| 1 subgroup | 331.7 [334.3, 321.8, 331.7] | **349.0** [350.4, 349.0, 324.6] | 287.2 [281.1, 290.9, 287.2] | 16.3 |
+| 4 subgroups | 307.9 [313.9, 307.9, 297.5] | 335.3 [307.9, 337.6, 335.3] | **297.3** [304.3, 294.3, 297.3] | 16.0 |
+| 4 subgroups from 1024 tokens | 306.7 [337.1, 299.2, 306.7] | 339.5 [345.3, 332.0, 339.5] | 295.8 [303.1, 295.8, 292.0] | 16.2 |
+
+At pp512 the last row runs the same kernel as "1 subgroup" (306.7 vs 331.7): that is the noise. test-backend-ops
+perf on other Q8_0 shapes (M x K, N = 512 / 1024 / 1536 / 2048), 1 vs 4 subgroups, TOPS: 1 is faster at 512 for
+all; at 1536 4 wins for 14336 x 4096 (5.61 vs 4.04) and 4096 x 14336 (4.99 vs 3.31), 1 for 1024 x 8192, 2048 x 2816
+and 2816 x 4096; MMQ 1.9-2.5 for all. So 4 subgroups from 1536 tokens (`GGML_VK_MMQ_REG_WG4`): pp512 and pp1024 get
+the 1-subgroup rows, pp2048 the 4-subgroup row. Used for dense Q8_0 MUL_MAT with at least 16 tokens, no batch dims,
+contiguous rows, an even block count and a 16-byte aligned offset; everything else stays on MMQ. Token generation
+does not use it. test-backend-ops on Meteor Lake: MUL_MAT q8_0 109/109 and MUL_MAT_ID 1319/1319 with all settings.
+On lavapipe (integer dot test hack, `LP_NATIVE_VECTOR_WIDTH=512` for subgroup 16) 107/107, and with extra edge cases
+(N 17 / 45 / 1040, odd block counts, row views) 112/112; scales off by 10% in the conversion failed 18 of
+112 (the cases that take this path), a wrong broadcast index in the kernel failed 14 of 107.
+
 ## Token generation, Meteor Lake
 
 Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;

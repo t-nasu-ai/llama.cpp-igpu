@@ -903,6 +903,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_matmul_stream_k_fixup;
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    // dense Q8_0 x Q8_1 matmul with the weights in registers (Xe-LPG), 1 or 4 subgroups per workgroup
+    vk_pipeline pipeline_mmq_reg_q8_0[2];
+    vk_pipeline pipeline_cvt_q8_0_w8;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
