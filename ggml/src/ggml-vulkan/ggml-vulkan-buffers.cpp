@@ -217,8 +217,112 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
     }
 }
 
+void ggml_vk_early_pool_release(vk_device_struct * device, size_t offset, size_t size) {
+    std::lock_guard<std::mutex> guard(device->early_pool_mutex);
+    device->early_pool_used -= size;
+    auto & fr = device->early_pool_free;
+    auto it = fr.emplace(offset, size).first;
+    // merge with the next and the previous free range
+    auto next = std::next(it);
+    if (next != fr.end() && it->first + it->second == next->first) {
+        it->second += next->second;
+        fr.erase(next);
+    }
+    if (it != fr.begin()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second == it->first) {
+            prev->second += it->second;
+            fr.erase(it);
+        }
+    }
+}
+
+void ggml_vk_early_pool_init(vk_device& device) {
+    const char * env = getenv("GGML_VK_EARLY_POOL_MB");
+    const size_t mb = env ? (size_t)atoll(env) : 0;
+    if (mb == 0) {
+        return;
+    }
+    try {
+        device->early_pool = ggml_vk_create_buffer_device(device, mb * 1048576);
+    } catch (const vk::SystemError& e) {
+        GGML_LOG_WARN("ggml_vulkan: early pool of %zu MB not allocated\n", mb);
+        return;
+    }
+    device->early_pool_free.clear();
+    device->early_pool_free.emplace(0, device->early_pool->size);
+    GGML_LOG_INFO("ggml_vulkan: early pool of %zu MB for buffers allocated after the weights\n", mb);
+}
+
+// Once weights exist, place device buffers in the early pool (first fit), nullptr if it does not fit
+static vk_buffer ggml_vk_create_buffer_pooled(vk_device& device, size_t size) {
+    if (!device->early_pool || size == 0) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> guard(device->early_pool_mutex);
+    bool weights = false;
+    for (ggml_backend_buffer_t b : device->backend_buffers) {
+        weights = weights || b->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    }
+    if (!weights) {
+        return nullptr;
+    }
+
+    vk::BufferUsageFlags usage_flags = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
+    if (device->buffer_device_address) {
+        usage_flags |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
+    }
+    vk::BufferCreateInfo buffer_create_info{ vk::BufferCreateFlags(), size, usage_flags, vk::SharingMode::eExclusive, 0, nullptr };
+    vk::Buffer vkbuf = device->device.createBuffer(buffer_create_info);
+    // same usage as the pool buffer, so the same memory types are allowed
+    const vk::MemoryRequirements req = device->device.getBufferMemoryRequirements(vkbuf);
+    const size_t align = std::max<size_t>(req.alignment, 64);
+
+    auto & fr = device->early_pool_free;
+    for (auto it = fr.begin(); it != fr.end(); ++it) {
+        const size_t off = (it->first + align - 1) / align * align;
+        if (off + req.size > it->first + it->second) {
+            continue;
+        }
+        const size_t r_off = it->first, r_size = it->second;
+        fr.erase(it);
+        if (off > r_off) {
+            fr.emplace(r_off, off - r_off);
+        }
+        if (off + req.size < r_off + r_size) {
+            fr.emplace(off + req.size, r_off + r_size - off - req.size);
+        }
+
+        vk_buffer buf = std::make_shared<vk_buffer_struct>();
+        buf->buffer = vkbuf;
+        buf->device_memory = device->early_pool->device_memory;
+        buf->memory_property_flags = device->early_pool->memory_property_flags;
+        buf->ptr = device->early_pool->ptr ? (uint8_t *)device->early_pool->ptr + off : nullptr;
+        buf->pooled = true;
+        buf->pool_offset = off;
+        buf->pool_size = req.size;
+        device->early_pool_used += req.size;
+        device->early_pool_peak = std::max(device->early_pool_peak, device->early_pool_used);
+        device->device.bindBufferMemory(buf->buffer, buf->device_memory, off);
+        buf->device = device;
+        buf->size = size;
+        if (device->buffer_device_address) {
+            const vk::BufferDeviceAddressInfo addressInfo(buf->buffer);
+            buf->bda_addr = device->device.getBufferAddress(addressInfo);
+        }
+        device->memory_logger->log_allocation(buf, size);
+        return buf;
+    }
+    device->device.destroyBuffer(vkbuf);
+    device->early_pool_misses++;
+    return nullptr;
+}
+
 vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
-    vk_buffer buf;
+    vk_buffer buf = ggml_vk_create_buffer_pooled(device, size);
+    if (buf) {
+        return buf;
+    }
     try {
         if (device->prefer_host_memory) {
             buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,

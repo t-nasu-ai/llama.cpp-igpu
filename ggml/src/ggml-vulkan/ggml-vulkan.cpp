@@ -6564,6 +6564,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->fence = device->device.createFence({});
 
         ggml_vk_init_iq_grids(device);
+        ggml_vk_early_pool_init(device);
 
         device->buffer_type = {
             /* .iface    = */ ggml_backend_vk_buffer_type_interface,
@@ -16036,6 +16037,19 @@ bool ggml_backend_buffer_is_vk(ggml_backend_buffer_t buffer) {
 void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_free_buffer()");
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
+    vk_device dev = ctx->dev_buffer ? ctx->dev_buffer->device : nullptr;
+    if (dev && dev->early_pool) {
+        std::lock_guard<std::mutex> guard(dev->early_pool_mutex);
+        auto & bb = dev->backend_buffers;
+        bb.erase(std::remove(bb.begin(), bb.end(), buffer), bb.end());
+        if (bb.empty() && dev->early_pool_peak > 0) {
+            // all backend buffers freed (model and context): report the use, to size the pool
+            GGML_LOG_INFO("ggml_vulkan: early pool: peak %.0f of %.0f MB used, %zu buffers did not fit\n",
+                dev->early_pool_peak / 1048576.0, dev->early_pool->size / 1048576.0, dev->early_pool_misses);
+            dev->early_pool_peak = 0;
+            dev->early_pool_misses = 0;
+        }
+    }
     ggml_vk_destroy_buffer(ctx->dev_buffer);
     delete ctx;
 }
@@ -16217,7 +16231,12 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
 
     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
 
-    return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+    ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+    if (ctx->device->early_pool) {
+        std::lock_guard<std::mutex> guard(ctx->device->early_pool_mutex);
+        ctx->device->backend_buffers.push_back(buffer);
+    }
+    return buffer;
 }
 
 size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
