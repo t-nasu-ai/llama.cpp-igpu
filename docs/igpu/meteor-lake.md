@@ -163,6 +163,17 @@ alone added instructions (5148) and was slower; with 16-row tiles skip + fold ha
 2 rows per lane still spill (3 KB with 8-row tiles, 4.4 KB with 16) and drop to 0.4-1.2 TOPS. MUL_MAT_ID q2_K 17/17
 on Meteor Lake; lavapipe 17/17, the second half scaled by the first half's scale fails 13.
 
+Q3_K (down) on the register kernel, now the default (`mtl-moe-q3k-t8.ps1`). The MoE MMQ for Q3_K has no spill
+already (BK_STEP 2, subgroup 8), so there was nothing to trim there. The register kernel from the first Q3_K try
+(2-byte aligned 110-byte blocks read from two uints, value = qs bits | hmask bit << 2, dot - 4 * sum(a)) with 8-row
+tiles and skipped rows: 3986 -> 2614 instructions, spill 2.8 KB -> 224 B. The scales cannot be folded (values -4..3
+times scales -32..31 do not fit in int8). q3_K in Qwen3-Coder (perf logger, 2 rounds), MMQ -> register kernel with
+4 subgroups per workgroup: `-ub 512` 1.43-1.52 -> 1.62-1.84 TOPS (2,568 / 2,731 -> 2,127 / 2,415 ms), `-ub 2048`
+1.86-1.91 -> 1.99-2.00 (2,045 / 2,102 -> 1,956 / 1,968 ms). test-backend-ops perf, 128 experts / 8 used:
+2048 x 768 1.24 -> 1.40 at 512 tokens, 1.89 -> 1.80 at 2048; 768 x 2048 1.26 -> 1.64 at 512. 2 subgroups 1.55-1.70,
+1 subgroup 1.00-1.34. t/s within noise (pp512 339.3 vs 335.6, pp2048 227.5 vs 235.0). MUL_MAT_ID q3_K 23/23 on Meteor
+Lake (3 local cases added); lavapipe 23/23, a wrong hmask bit or a broken 2-byte aligned load fails 15.
+
 DP4a ceiling in a Vulkan shader (`dp4a-peak.ps1` with a test patch, not committed): a shader that runs independent
 DP4a accumulator chains in registers, dispatched with the op count of MUL_MAT 4096 x 512 x 14336. 4-32 chains per
 invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 required); with subgroup 32 it spills
