@@ -907,8 +907,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_mmq_reg_q8_0[2];
     vk_pipeline pipeline_cvt_q8_0_w8;
     vk_pipeline pipeline_cvt_q8_0_w8_tile;
-    // MoE Q2_K x Q8_1 matmul with the weights in registers (Xe-LPG)
+    // MoE Q2_K / Q3_K x Q8_1 matmul with the weights in registers (Xe-LPG)
     vk_pipeline pipeline_mmq_reg_id_q2_k;
+    vk_pipeline pipeline_mmq_reg_id_q3_k;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV

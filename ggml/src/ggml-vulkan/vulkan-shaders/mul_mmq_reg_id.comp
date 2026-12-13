@@ -7,12 +7,12 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
-// MoE (MUL_MAT_ID) Q2_K x Q8_1 matmul with the weights in registers, for GPUs without matrix cores (Xe-LPG).
+// MoE (MUL_MAT_ID) Q2_K / Q3_K x Q8_1 matmul with the weights in registers, for GPUs without matrix cores (Xe-LPG).
 // The row map of count_experts has tiles of 8 rows (token, slot) of one expert; a subgroup of 16 lanes takes one
 // tile, lanes 0-7 hold the activations of one row each, every lane RW output rows of the expert's weights, read in
-// place (Q2_K is 84 bytes, read as uints, no conversion). The activations go over the subgroup with constant-index
-// broadcasts, the unused rows of a tile are skipped, the scales are multiplied into the 2-bit values.
-// Xe-LPG: RW 1, no spill; RW 2 spills 3 KB.
+// place (Q2_K is 84 bytes, read as uints; Q3_K 110 bytes, 2-byte aligned; no conversion). The activations go over
+// the subgroup with constant-index broadcasts, the unused rows of a tile are skipped, the Q2_K scales are multiplied
+// into the 2-bit values. Xe-LPG: RW 1; Q2_K no spill, Q3_K 224 B; RW 2 spills 3 KB.
 
 #define S 16
 #define TOKS 8 // rows (token, slot) per tile; lanes 8-15 hold copies and are not broadcast
@@ -26,6 +26,7 @@ struct block_q8_1_x4_packed128 {
 };
 
 layout(binding = 0) readonly buffer A { uint data_a[]; };
+layout(binding = 0) readonly buffer A16 { uint16_t data_a16[]; };
 layout(binding = 1) readonly buffer B { block_q8_1_x4_packed128 data_b[]; };
 layout(binding = 2) writeonly buffer D { float data_d[]; };
 layout(binding = 3) readonly buffer IDS { int data_ids[]; };
@@ -49,7 +50,17 @@ layout(push_constant) uniform parameter {
     uint row_ids_offset;
 } p;
 
+#if defined(DATA_A_Q3_K)
+#define A_BLOCK_BYTES 110 // block_q3_K: hmask[32], qs[64], scales[12], d; only 2-byte aligned
+
+// 4 bytes at a 2-byte aligned offset
+uint load_u32(const uint off) {
+    const uint k = off / 4;
+    return (off & 2) == 0 ? data_a[k] : (data_a[k] >> 16) | (data_a[k + 1] << 16);
+}
+#else
 #define A_BLOCK_UINTS 21 // block_q2_K: scales[16], qs[64], d, dmin
+#endif
 
 void main() {
     const uint tile_idx = gl_WorkGroupID.y + gl_WorkGroupID.z * gl_NumWorkGroups.y;
@@ -73,7 +84,11 @@ void main() {
     uint a_base[RW];
     [[unroll]] for (uint i = 0; i < RW; i++) {
         const uint row = min(row0 + i * S + lane, p.M - 1);
+#if defined(DATA_A_Q3_K)
+        a_base[i] = (expert * p.batch_stride_a + row * p.stride_a) / 256 * A_BLOCK_BYTES;
+#else
         a_base[i] = (expert * p.batch_stride_a + row * p.stride_a) / 256 * A_BLOCK_UINTS;
+#endif
     }
 
     float accf[RW][TOKS];
@@ -84,6 +99,88 @@ void main() {
     }
 
     const uint KB256 = p.K / 256;
+#if defined(DATA_A_Q3_K)
+    // value = ((qs >> 2s) & 3) - 4 * !hmask bit; with v = (qs bits) | (hmask bit << 2) in 0..7 the sum is
+    // dot(v, a) - 4 * sum(a), and the per-16 sums of a are broadcast like for the Q2_K mins
+    for (uint kq = 0; kq < KB256; kq++) {
+        uint aux[RW][4];
+        float dq[RW];
+        uint hm[RW][8];
+        [[unroll]] for (uint i = 0; i < RW; i++) {
+            const uint ab = a_base[i] + kq * A_BLOCK_BYTES;
+            const uint s0 = load_u32(ab + 96);
+            const uint s1 = load_u32(ab + 100);
+            const uint s2 = load_u32(ab + 104);
+            aux[i][0] = (s0 & 0x0F0F0F0F) | (((s2 >> 0) & 0x03030303) << 4);
+            aux[i][1] = (s1 & 0x0F0F0F0F) | (((s2 >> 2) & 0x03030303) << 4);
+            aux[i][2] = ((s0 >> 4) & 0x0F0F0F0F) | (((s2 >> 4) & 0x03030303) << 4);
+            aux[i][3] = ((s1 >> 4) & 0x0F0F0F0F) | (((s2 >> 6) & 0x03030303) << 4);
+            dq[i] = unpackHalf2x16(uint(data_a16[(ab + 108) / 2])).x;
+            [[unroll]] for (uint v = 0; v < 8; v++) {
+                hm[i][v] = load_u32(ab + 4 * v);
+            }
+        }
+        [[unroll]] for (uint n = 0; n < 2; n++) {
+            uint q[RW][8];
+            [[unroll]] for (uint i = 0; i < RW; i++) {
+                const uint ab = a_base[i] + kq * A_BLOCK_BYTES + 32 + n * 32;
+                [[unroll]] for (uint v = 0; v < 8; v++) {
+                    q[i][v] = load_u32(ab + 4 * v);
+                }
+            }
+            [[unroll]] for (uint s = 0; s < 4; s++) {
+                const uint ks = n * 4 + s;
+                const uint ib = b_ib + kq * 8 + ks;
+                const ivec4 av0 = data_b[ib / 4].qs[(ib % 4) * 2];
+                const ivec4 av1 = data_b[ib / 4].qs[(ib % 4) * 2 + 1];
+                const float db = float(data_b[ib / 4].ds[ib % 4].x);
+                int sa0 = 0;
+                int sa1 = 0;
+                [[unroll]] for (uint v = 0; v < 4; v++) {
+                    sa0 = dotPacked4x8AccSatEXT(av0[v], 0x01010101, sa0);
+                    sa1 = dotPacked4x8AccSatEXT(av1[v], 0x01010101, sa1);
+                }
+
+                // scales of the two 16-value halves: bytes 2 * ks and 2 * ks + 1 of aux, minus 32
+                int w0[RW][4];
+                int w1[RW][4];
+                int sc0[RW], sc1[RW];
+                [[unroll]] for (uint i = 0; i < RW; i++) {
+                    const uint sw = aux[i][ks / 2] >> (16 * (ks % 2));
+                    sc0[i] = int(sw & 0xFF) - 32;
+                    sc1[i] = int((sw >> 8) & 0xFF) - 32;
+                    [[unroll]] for (uint v = 0; v < 4; v++) {
+                        const uint h0 = hm[i][v];
+                        const uint h1 = hm[i][v + 4];
+                        w0[i][v] = int(((q[i][v] >> (2 * s)) & 0x03030303) | (((h0 >> ks) & 0x01010101) << 2));
+                        w1[i][v] = int(((q[i][v + 4] >> (2 * s)) & 0x03030303) | (((h1 >> ks) & 0x01010101) << 2));
+                    }
+                }
+
+#define TOK(J) if (J < ne1) { \
+                    const float dbj = subgroupBroadcast(db, J); \
+                    const int sa0j = subgroupBroadcast(sa0, J); \
+                    const int sa1j = subgroupBroadcast(sa1, J); \
+                    int t0[RW]; int t1[RW]; \
+                    [[unroll]] for (uint i = 0; i < RW; i++) { t0[i] = 0; t1[i] = 0; } \
+                    [[unroll]] for (uint v = 0; v < 4; v++) { \
+                        const int b0 = subgroupBroadcast(av0[v], J); \
+                        const int b1 = subgroupBroadcast(av1[v], J); \
+                        [[unroll]] for (uint i = 0; i < RW; i++) { \
+                            t0[i] = dotPacked4x8AccSatEXT(w0[i][v], b0, t0[i]); \
+                            t1[i] = dotPacked4x8AccSatEXT(w1[i][v], b1, t1[i]); \
+                        } \
+                    } \
+                    [[unroll]] for (uint i = 0; i < RW; i++) { \
+                        accf[i][J] += dbj * dq[i] * float(sc0[i] * (t0[i] - 4 * sa0j) + sc1[i] * (t1[i] - 4 * sa1j)); \
+                    } \
+                }
+                TOK(0) TOK(1) TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7)
+#undef TOK
+            }
+        }
+    }
+#else
     for (uint kq = 0; kq < KB256; kq++) {
         uvec4 sc[RW];
         vec2 dm[RW];
@@ -152,6 +249,7 @@ void main() {
             }
         }
     }
+#endif
 
 #define STORE(J) if (J < ne1) { \
         const uint dj = subgroupBroadcast(d_off, J); \

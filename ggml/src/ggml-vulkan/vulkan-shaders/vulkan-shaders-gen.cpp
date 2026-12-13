@@ -1019,6 +1019,7 @@ void process_shaders() {
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     string_to_spv("mul_mmq_reg_q8_0", "mul_mmq_reg_q8_0.comp", {});
     string_to_spv("mul_mmq_reg_id_q2_k", "mul_mmq_reg_id.comp", {});
+    string_to_spv("mul_mmq_reg_id_q3_k", "mul_mmq_reg_id.comp", {{"DATA_A_Q3_K", "1"}});
     string_to_spv("cvt_q8_0_w8", "cvt_q8_0_w8.comp", {});
     string_to_spv("cvt_q8_0_w8_tile", "cvt_q8_0_w8.comp", {{"TILE", "1"}});
 #endif
