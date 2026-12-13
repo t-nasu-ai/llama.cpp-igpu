@@ -1153,6 +1153,16 @@ struct vk_device_struct {
 
     vk_buffer iq_grid_buf;
 
+    // Memory allocated at device init, before the weights. Buffers allocated after the weights are placed in
+    // it (GGML_VK_EARLY_POOL_MB): on Intel iGPUs memory allocated late is slower for latency-bound kernels.
+    vk_buffer early_pool;
+    std::mutex early_pool_mutex;
+    std::map<size_t, size_t> early_pool_free;       // offset -> size
+    size_t early_pool_used = 0;
+    size_t early_pool_peak = 0;
+    size_t early_pool_misses = 0;                   // buffers that did not fit
+    std::vector<ggml_backend_buffer_t> backend_buffers; // to see when weights exist
+
     ggml_backend_buffer_type buffer_type;
 
     bool disable_fusion;
@@ -1191,6 +1201,8 @@ inline void vk_command_pool::destroy(vk::Device& device) {
     cmd_buffers.clear();
 }
 
+void ggml_vk_early_pool_release(vk_device_struct * device, size_t offset, size_t size);
+
 struct vk_buffer_struct {
     vk::Buffer buffer = VK_NULL_HANDLE;
     vk::DeviceMemory device_memory = VK_NULL_HANDLE;
@@ -1201,6 +1213,11 @@ struct vk_buffer_struct {
 
     vk_device device;
 
+    // placed in device->early_pool: the range to give back, no memory of its own
+    bool pooled = false;
+    size_t pool_offset = 0;
+    size_t pool_size = 0;
+
     ~vk_buffer_struct() {
         if (size == 0) {
             return;
@@ -1209,7 +1226,11 @@ struct vk_buffer_struct {
 
         // bump before destroying, so a thread that sees the buffer gone also sees the new count
         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
-        device->device.freeMemory(device_memory);
+        if (pooled) {
+            ggml_vk_early_pool_release(device.get(), pool_offset, pool_size);
+        } else {
+            device->device.freeMemory(device_memory);
+        }
         device->device.destroyBuffer(buffer);
     }
 };
