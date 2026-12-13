@@ -564,13 +564,61 @@ Starting each row at another column block (`softmax-rot-probe`, test-backend-ops
 except gpt-oss at 2048 (28 -> 33-40 GB/s). In test-backend-ops with the same shapes (`softmax-perf-cases`), SOFT_MAX ran
 61-67 GB/s (src + mask + dst) for most of them, in-place or not, also 2048 x 2048 x 16 (about 8 ms per call vs 22 ms
 in the model); 4096 x 4096 x 16 ran 54 (64 in-place) and 1024 x 1024 x 64 ran 38 GB/s (about 7 ms vs 46-60 ms in
-the model). So the shader is not the cause; it is
-something about running in the model graph (placement in a compute buffer of 1-4 GB, time of the KQ matmul counted
-to SOFT_MAX by the perf logger, or caches; not checked).
+the model). So the shader is not the cause. Found later: the compute buffer is allocated after the weights, and
+such buffers are slow for this kernel; see "Buffers allocated after the weights" below.
 
 -fa 0 vs -fa 1 again (`mtl-fa-check.ps1`, 21094e517, `-r 1`, median of 3 alternating rounds): see the table in
 README-igpu.md "Recommended settings". With short context `-fa 1` is the same or faster for all three models; at
 depth 8192 `-fa 0` stays ahead for Qwen3.6 (pp512 211.3 vs 164.3) and Gemma-4 (205.2 vs 131.5).
+
+## Buffers allocated after the weights (SOFT_MAX 4x slower) on Meteor Lake
+
+In the models SOFT_MAX of the KQ matrix (`-fa 0`) took 0.64-0.93 us per row (rows of 1024 and 2048 floats, 12-26
+GB/s), in a small test-backend-ops graph of the same shape 0.15-0.26 us (43-65 GB/s). The time grows with the
+number of rows, not with their length. Checked one at a time, each with a probe (timestamps around the node,
+`GGML_VK_PROBE_TS`), none of these was the cause:
+
+- the perf logger (the timestamps give the same times), host memory, graph optimize / fusion
+- the mask (f32 like the models or f16), in place, sinks (gpt-oss), a causal 0 / -inf mask, wide logits (scale up
+  to 32 in the small graph; scale 0.0001 in the models)
+- clocks or power: every layer is equally slow, the KQ matmul just before runs as fast as in the small graph, 16
+  spinning CPU processes or `-t 1` change nothing
+- caches / TLB state left by the ops before: SOFT_MAX run twice in a row is slow both times; 2-3 GB read before the
+  KQ matmul in the small graph costs 0-20%
+- the dispatch: pipeline, workgroups, descriptor ranges and push constants are the same as in the small graph
+- the buffer of the model: SOFT_MAX on a copy of KQ and the mask in a buffer allocated at the first softmax is just
+  as slow; the copy itself (132 MB) takes 5.1 ms in both, so plain bandwidth is the same
+
+Reproduced in the small graph by allocating other buffers first (zero-filled, never read), 1024 x 1024 x 32 / 1024 x
+1024 x 64 with sinks, us per row:
+
+| allocated before KQ | 0 | 12 GB | 13-14 GB | 15 GB | 16 GB | 20 GB | 16 GB after KQ |
+|---|---|---|---|---|---|---|---|
+| us per row | 0.15 / 0.20 | 0.17 / 0.21 | 0.15-0.68 | 0.67 / 0.91 | 0.68 / 0.93 | 0.69 / 0.94 | 0.16 / 0.20 |
+
+The threshold moved between runs (14 GB fast in one run, slow in the next), heap usage stayed far below the budget
+(16.5 of 27.3 GB), free RAM was 12-22 GB, and the GPU address is not it either (the models' KQ sits 11.2 GB into the
+range and is slow). The models allocate 11-12 GB of weights (and read the model file) before the compute buffer.
+Likely the driver or OS backs early allocations with large pages and later ones with small pages once contiguous
+memory runs low (not checked directly). In the models, SOFT_MAX on a copy in a buffer allocated at device init
+(`softmax-reserve-probe`, `mtl-softmax-reserve.ps1`) ran 0.149-0.262 us per row, the same as in the small graph.
+
+Change: `GGML_VK_EARLY_POOL_MB=<n>` allocates n MB at device init; once a backend buffer with weights exists, device
+buffers (compute buffer, KV cache, prealloc) are placed in it (first fit, freed ranges merged); what does not fit is
+allocated as before. `mtl-early-pool.ps1`, 79c29acc2 + patch, pool 3072 MB, `-r 1`, median of 3 alternating
+rounds, t/s off / pool:
+
+| model | pp512 `-fa 0` | pp512 `-fa 1` | tg128 `-fa 0` / `-fa 1` | pp2048 `-ub 2048 -fa 0` | pp2048 `-ub 2048 -fa 1` |
+|---|---|---|---|---|---|
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 401.2 / 423.0 | 415.3 / 434.3 | 30.5 / 31.2, 31.1 / 30.7 | 255.6 / **323.3** (+26%) | 365.5 / 367.8 |
+| gpt-oss-20b UD-Q4_K_XL | 318.5 / 319.7 | 327.3 / 332.8 | 21.3 / 21.9, 22.2 / 21.9 | 239.8 / **293.0** (+22%) | 356.1 / 352.3 |
+| Qwen3.6-35B-A3B UD-IQ3_S | 272.8 / 275.3 | 264.8 / 277.0 | 20.9 / 20.7, 20.4 / 20.6 | 279.6 / **316.2** (+13%) | 307.4 / 313.8 |
+| Gemma-4 26B-A4B UD-IQ4_NL | 322.0 / 340.9 | 358.9 / 360.3 | 16.2 / 16.2, 16.6 / 16.0 | 306.7 / **342.9** (+12%) | 300.1 / **338.5** (+13%) |
+
+Perplexity on README-igpu.md (4 x 512, `-fa 0`) is identical with and without the pool for all four models. Per op,
+Qwen3-Coder pp1024 `-ub 1024 -fa 0` (perf logger, last graph): SOFT_MAX 1062 -> 247 ms, the other ops within
++-5-15% (noise of single perf logger runs), sum of the ops 3404 -> 2592 ms (-24%). Off by default because the pool
+takes its RAM for the whole run.
 
 ## Long context prefill on Meteor Lake (flash attention)
 
