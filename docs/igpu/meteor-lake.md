@@ -317,6 +317,14 @@ noise. test-backend-ops perf, 6 shapes x 512-2048 tokens: MMQ 3.1-3.7 TOPS, regi
 is slower at 2048 tokens (4.56-4.60 TOPS), 4 subgroups at 512 about the same: the 1536-token switch stays. MUL_MAT
 q4_K 125/125 on Meteor Lake; lavapipe 127/127, wrong mins of sub-blocks 4-7 fail 10, a min term off by 10% fails 11.
 
+Dense Q5_K on the same kernel (`mtl-q5k-reg.ps1`): `cvt_q5_k_w8.comp` is the Q4_K converter plus the fifth bit from
+qh (values 0..31 as int8; 176-byte blocks through shared memory); the MINS kernel is reused unchanged. Qwen3-Coder-30B-A3B
+(15 dense q5_K matmuls), perf logger pp1024 `-ub 1024`: q5_K m=4096 k=2048 37.8 -> 11.0 ms, m=2048 k=4096 30.7 -> 9.0,
+m=512 k=2048 10.5 -> 2.2 (3.4-4.8x); 79 -> 22 ms of about 3,400 per graph, so t/s moves about 2%, below the noise
+(median of 3 alternating rounds, old / new: pp512 403.2 / 404.6, pp2048 `-ub 2048` 254.8 / 254.4 with `-fa 0`;
+the other three models change within the noise). gpt-oss (hidden size 2880, not a multiple of 256) stays on MMQ.
+lavapipe MUL_MAT q5_K all pass, a wrong shift of the fifth bit fails 11. `GGML_VK_MMQ_REG_Q5K=0` keeps Q5_K on MMQ.
+
 ## Token generation, Meteor Lake
 
 Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;

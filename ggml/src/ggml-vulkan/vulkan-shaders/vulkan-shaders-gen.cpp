@@ -1024,6 +1024,7 @@ void process_shaders() {
     string_to_spv("cvt_q8_0_w8_tile", "cvt_q8_0_w8.comp", {{"TILE", "1"}});
     string_to_spv("mul_mmq_reg_q4_k", "mul_mmq_reg_q8_0.comp", {{"MINS", "1"}});
     string_to_spv("cvt_q4_k_w8", "cvt_q4_k_w8.comp", {});
+    string_to_spv("cvt_q5_k_w8", "cvt_q5_k_w8.comp", {});
 #endif
     string_to_spv("quantize_q8_1_x4_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}});
 
