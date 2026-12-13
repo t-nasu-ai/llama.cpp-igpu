@@ -106,6 +106,26 @@ AMD int8 shape has K = 16, the Intel one K = 32, so one multiply mixes two scale
 failures for the other types are not explained yet. A and B are loaded with coopMatLoad from shared memory, so their
 layouts do not matter for the shader. Even where it was correct it ran at 0.56-0.70x of the f16 path.
 
+### Early pool (`GGML_VK_EARLY_POOL_MB`) on Lunar Lake: no consistent gain
+
+On Meteor Lake buffers allocated after the weights are slow for SOFT_MAX (4x), and the early pool gave pp2048
+`-fa 0` +12-26% (see meteor-lake.md). Lunar Lake does not have that problem: SOFT_MAX of Qwen3-Coder-30B-A3B at
+pp1024 `-ub 1024 -fa 0` takes 132-157 ms per graph without the pool (Meteor Lake 1062 ms), and 198-211 ms with it.
+`lunar-early-pool.ps1`, 175c9d165, pool 2048 MB, `-r 1`, median of 3 alternating rounds, run twice, t/s off / pool
+(change in run 1, run 2):
+
+| model | pp512 `-fa 0` | pp512 `-fa 1` | tg128 `-fa 0` | pp2048 `-ub 1024 -fa 0` | pp2048 `-ub 1024 -fa 1` |
+|---|---|---|---|---|---|
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | -2.9%, -3.5% | +4.5%, -13.7% | +1.0%, -10.9% | +4.0%, +1.2% | +19.8%, +7.4% |
+| gpt-oss-20b UD-Q4_K_XL | -12.2%, +11.7% | -0.4%, -0.8% | -9.3%, -1.1% | +3.0%, +9.5% | +0.3%, +0.6% |
+| Qwen3.6-35B-A3B UD-IQ3_S | +2.2%, -0.4% | +0.3%, +2.8% | -1.7%, +0.7% | +4.8%, +4.6% | 0.0%, +4.0% |
+| Gemma-4 26B-A4B UD-IQ4_NL | +3.1%, +2.8% | +5.5%, -1.0% | -0.5%, -0.9% | +9.8%, +4.0% | +14.0%, +2.6% |
+
+The two runs disagree by up to 24 points for the same cell, so most of this is noise; pp2048 is slightly ahead in
+both runs for most models, tg and pp512 are not. The pool also takes 2 GB of the 16 GB the GPU may use. Keep it off
+on Lunar Lake. Perplexity (README-igpu.md, 4 x 512, `-fa 0`) is identical with and without the pool; gpt-oss-20b
+gives nan from chunk 3 on in both (not the pool; Meteor Lake gives 16.24 on the same text, not looked into yet).
+
 ## Token generation, Lunar Lake
 
 Intel Core Ultra (Lunar Lake), Arc 140V, LPDDR5X, Windows, `llama-bench -p 0 -n 128 -r 3`.
