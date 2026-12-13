@@ -56,5 +56,8 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
 - `GGML_VK_GDN_COPY_V=N`: Gated DeltaNet (Intel variant) copies a strided v into a contiguous buffer when the call has more than N tokens; -1 never (Xe2 default 512, others -1)
 - `GGML_VK_MMVQ_IQ_SHMEM=1`: IQ2/IQ3 MMVQ copy the (bit-packed) grid table into shared memory per workgroup instead of reading it from a storage buffer
 
+- `LLAMA_GPT_OSS_DOWN_F16ACC=1` (read by llama.cpp, not the backend): gpt-oss MoE down projection without the f32
+  accumulator request (old behavior; nan on Lunar Lake)
+
 PowerShell keeps environment variables for the whole session: remove them (`Remove-Item Env:NAME`) before
 measuring a baseline.
