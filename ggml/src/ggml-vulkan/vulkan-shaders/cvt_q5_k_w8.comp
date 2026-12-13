@@ -1,0 +1,77 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// Q5_K blocks to the layout of mul_mmq_reg_q8_0 (MINS), as cvt_q4_k_w8: values 0..31 as int8 [M / 16][K / 32][2][16]
+// uvec4, and per 32 values the scale d * sc and the min dmin * m, f32 [M / 16][K / 32][16] each. Exact, the mins stay.
+// A workgroup converts 16 rows x one 256-value block (176 bytes per row) through shared memory.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A4 { uvec4 data_a4[]; };
+layout(binding = 1) writeonly buffer W { uvec4 data_w[]; };
+layout(binding = 2) writeonly buffer WD { float data_wd[]; };
+layout(binding = 3) writeonly buffer WM { float data_wm[]; };
+
+layout(push_constant) uniform parameter {
+    uint nb; // 256-value blocks per row
+    uint m;  // rows
+} p;
+
+const uint BW = 176 / 4; // words per block: dm, scales[12], qh[32], qs[128]
+
+shared uint sh[16 * BW];
+
+uint scale_byte(const uint base, const uint j) {
+    return (sh[base + 1 + j / 4] >> (8 * (j % 4))) & 0xFF;
+}
+
+void main() {
+    const uint kb = gl_WorkGroupID.x;
+    const uint r0 = gl_WorkGroupID.y * 16;
+    const uint tid = gl_LocalInvocationID.x;
+
+    for (uint i = tid; i < 16 * BW / 4; i += 128) {
+        const uint rl = i / (BW / 4);
+        const uint c = i % (BW / 4);
+        const uint r = r0 + rl;
+        const uvec4 v = r < p.m ? data_a4[(r * p.nb + kb) * (BW / 4) + c] : uvec4(0);
+        sh[rl * BW + c * 4 + 0] = v.x;
+        sh[rl * BW + c * 4 + 1] = v.y;
+        sh[rl * BW + c * 4 + 2] = v.z;
+        sh[rl * BW + c * 4 + 3] = v.w;
+    }
+    barrier();
+
+    const uint kl = tid / 16; // 32-value sub-block
+    const uint rl = tid % 16;
+    if (r0 + rl >= p.m) {
+        return;
+    }
+    const uint base = rl * BW;
+    const vec2 dm = unpackHalf2x16(sh[base]);
+
+    // get_scale_min_k4
+    uint sc, mn;
+    if (kl < 4) {
+        sc = scale_byte(base, kl) & 63;
+        mn = scale_byte(base, kl + 4) & 63;
+    } else {
+        sc = (scale_byte(base, kl + 4) & 0xF) | ((scale_byte(base, kl - 4) >> 6) << 4);
+        mn = (scale_byte(base, kl + 4) >> 4) | ((scale_byte(base, kl) >> 6) << 4);
+    }
+
+    // qs[32 * (kl / 2) + l]: low nibble for even kl, high for odd; bit kl of qh[l] is bit 4
+    const uint wq = base + 12 + 8 * (kl / 2);
+    const uint wh = base + 4;
+    const uint sh4 = 4 * (kl % 2);
+    uint o[8];
+    [[unroll]] for (uint v = 0; v < 8; v++) {
+        o[v] = ((sh[wq + v] >> sh4) & 0x0F0F0F0F) | (((sh[wh + v] >> kl) & 0x01010101) << 4);
+    }
+    const uint g = (r0 / 16) * (p.nb * 8) + kb * 8 + kl;
+    data_w[g * 32 + rl] = uvec4(o[0], o[1], o[2], o[3]);
+    data_w[g * 32 + 16 + rl] = uvec4(o[4], o[5], o[6], o[7]);
+    data_wd[g * 16 + rl] = dm.x * float(sc);
+    data_wm[g * 16 + rl] = dm.y * float(mn);
+}

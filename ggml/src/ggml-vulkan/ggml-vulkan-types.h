@@ -922,6 +922,7 @@ struct vk_device_struct {
     // dense Q4_K through the register matmul, converted with its mins
     vk_pipeline pipeline_mmq_reg_q4_k[2];
     vk_pipeline pipeline_cvt_q4_k_w8;
+    vk_pipeline pipeline_cvt_q5_k_w8;
     // MoE Q2_K / Q3_K x Q8_1 matmul with the weights in registers (Xe-LPG)
     vk_pipeline pipeline_mmq_reg_id_q2_k;
     vk_pipeline pipeline_mmq_reg_id_q3_k;
