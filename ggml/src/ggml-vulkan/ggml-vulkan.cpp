@@ -4574,6 +4574,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_q4_k[i], i == 0 ? "mul_mmq_reg_q4_k_wg1" : "mul_mmq_reg_q4_k_wg4", mul_mmq_reg_q4_k_len, mul_mmq_reg_q4_k_data, "main", 5, 4 * sizeof(uint32_t), {32 * sgs, 16, 1}, {16 * sgs, 2, 1}, 1, false, true, 16);
             }
             ggml_vk_create_pipeline(device, device->pipeline_cvt_q4_k_w8, "cvt_q4_k_w8", cvt_q4_k_w8_len, cvt_q4_k_w8_data, "main", 4, 2 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
+            // dense Q5_K: the same kernel, the converter adds the fifth bit
+            ggml_vk_create_pipeline(device, device->pipeline_cvt_q5_k_w8, "cvt_q5_k_w8", cvt_q5_k_w8_len, cvt_q5_k_w8_data, "main", 4, 2 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
         }
     }
     if (ggml_vk_mmqid_reg_enabled(device)) {
@@ -8509,8 +8511,10 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     // converted weights in groups of 16 rows (rows padded to 16); not above 256 MB (e.g. an output layer for all logits)
     const uint64_t reg_rows = ggml_vk_align_size(ne01, 16);
     const uint64_t reg_q_sz = ggml_vk_align_size(reg_rows * ne10, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
-    const bool reg_q4k = src0->type == GGML_TYPE_Q4_K && ctx->device->pipeline_mmq_reg_q4_k[0] && ne10 % 256 == 0;
-    // Q4_K: scales and mins (d * sc, dmin * m per 32 values)
+    // Q4_K / Q5_K: scales and mins (d * sc, dmin * m per 32 values), the same kernel
+    static const bool reg_q5k_off = getenv("GGML_VK_MMQ_REG_Q5K") && atoi(getenv("GGML_VK_MMQ_REG_Q5K")) == 0;
+    const bool reg_q4k = (src0->type == GGML_TYPE_Q4_K || (src0->type == GGML_TYPE_Q5_K && !reg_q5k_off)) && ctx->device->pipeline_mmq_reg_q4_k[0] && ne10 % 256 == 0;
+    vk_pipeline reg_cvt_k = src0->type == GGML_TYPE_Q5_K ? ctx->device->pipeline_cvt_q5_k_w8 : ctx->device->pipeline_cvt_q4_k_w8;
     const uint64_t reg_s_sz = reg_rows * (ne10 / 32) * sizeof(float);
     const uint64_t reg_s_al = ggml_vk_align_size(reg_s_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
     const uint64_t reg_sz = reg_q_sz + (reg_q4k ? reg_s_al + reg_s_sz : reg_s_sz);
@@ -8564,7 +8568,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         }
         if (use_reg) {
             ggml_pipeline_request_descriptor_sets(ctx, reg_pipeline, 1);
-            ggml_pipeline_request_descriptor_sets(ctx, reg_q4k ? ctx->device->pipeline_cvt_q4_k_w8 : (ne10 / 32) % 2 == 0 ? ctx->device->pipeline_cvt_q8_0_w8_tile : ctx->device->pipeline_cvt_q8_0_w8, 1);
+            ggml_pipeline_request_descriptor_sets(ctx, reg_q4k ? reg_cvt_k : (ne10 / 32) % 2 == 0 ? ctx->device->pipeline_cvt_q8_0_w8_tile : ctx->device->pipeline_cvt_q8_0_w8, 1);
         }
     }
 
@@ -8677,7 +8681,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         struct { uint32_t nb, kb, m; } cpc = { (uint32_t)nblk, (uint32_t)(ne10 / 32), (uint32_t)ne01 };
         if (reg_q4k) {
             struct { uint32_t nb, m; } qpc = { (uint32_t)(ne10 / 256), (uint32_t)ne01 };
-            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_cvt_q4_k_w8,
+            ggml_vk_dispatch_pipeline(ctx, subctx, reg_cvt_k,
                 { vk_subbuffer{ d_X, x_buf_offset, x_range }, reg_q, reg_d, reg_m }, qpc,
                 { (uint32_t)(ne10 / 256) * 128, (uint32_t)CEIL_DIV(ne01, 16), 1 });
         // tiles of 16 rows x 16 blocks when the rows are 4-byte aligned

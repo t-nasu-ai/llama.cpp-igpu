@@ -33,8 +33,9 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
   Xe-LPG iGPUs only)
 - `GGML_VK_MMQ_SWZ=<g>`: tile order of the dense integer dot matmul: each tile of A (weights) does g tiles of B one
   after another; 1 is A tiles first, as upstream (default: 8 on Xe-LPG iGPUs, 1 elsewhere)
-- `GGML_VK_MMQ_REG=0` / `=1`: dense Q8_0 / Q4_K prefill with the register matmul (weights converted to int8 first) off /
-  on (default: on for Xe-LPG iGPUs only; needs integer dot and subgroup size 16)
+- `GGML_VK_MMQ_REG=0` / `=1`: dense Q8_0 / Q4_K / Q5_K prefill with the register matmul (weights converted to int8
+  first) off / on (default: on for Xe-LPG iGPUs only; needs integer dot and subgroup size 16)
+- `GGML_VK_MMQ_REG_Q5K=0`: dense Q5_K back on MMQ (Q8_0 / Q4_K stay on the register matmul)
 - `GGML_VK_MMQ_REG_WG4=<n>`: tokens from which the register matmul runs 4 subgroups per workgroup instead of 1
   (default 1536)
 - `GGML_VK_EARLY_POOL_MB=<n>`: allocate n MB at device init, before the weights, and place the buffers allocated once
