@@ -304,6 +304,19 @@ changes -4 to +24%; kernel alone (index change) within noise. t/s within noise (
 Meteor Lake; lavapipe 115/115 (cases with 10 and 6 blocks per row added), broken loads in the tiled conversion fail
 10, wrong scales in the old one fail 3 (the odd block counts), a wrong kernel index fails 21.
 
+Dense Q4_K on the same register matmul (`mtl-mmq-reg-q4k.ps1`, now the default with Q8_0). `cvt_q4_k_w8.comp`
+converts exactly, the mins stay: values 0..15 as int8 in the 16-row groups, and per 32 values the scale d * sc and
+the min dmin * m as f32 (Q4_K's scales and mins are per 32 values, like the Q8_1 blocks). A workgroup converts 16
+rows x one 256-value block (144 bytes, 16-byte aligned) through shared memory, consecutive threads write consecutive
+16 bytes. The kernel (MINS variant) subtracts min * ds.y (d * sum of the Q8_1 block, already there): one broadcast
+and one FMA more per 32 values. 899-900 instructions, no spill. Qwen3-Coder-30B-A3B (dense attention projections
+in q4_K), perf logger, 2 rounds: `-ub 512` 3.05-3.19 -> 4.62-5.17 TOPS (2,025 / 1,940 -> 1,340 / 1,195 ms), without
+the conversion 5.89-5.90; `-ub 2048` 3.00-3.25 -> 6.41-6.47 (2,064 / 1,903 -> 965 / 955 ms), the conversion within
+noise. test-backend-ops perf, 6 shapes x 512-2048 tokens: MMQ 3.1-3.7 TOPS, register matmul 4.7-7.1. pp512 372.2 ->
+400.1 (+7.5%), pp2048 241.9 -> 250.6 (+3.6%) (median of 3 alternating rounds, `-ub` = p). 1 subgroup per workgroup
+is slower at 2048 tokens (4.56-4.60 TOPS), 4 subgroups at 512 about the same: the 1536-token switch stays. MUL_MAT
+q4_K 125/125 on Meteor Lake; lavapipe 127/127, wrong mins of sub-blocks 4-7 fail 10, a min term off by 10% fails 11.
+
 ## Token generation, Meteor Lake
 
 Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;

@@ -7,9 +7,9 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
-// Dense Q8_0 x Q8_1 matmul with the weights in registers, for GPUs without matrix cores (Xe-LPG).
-// The weights come as int8 values and f32 scales in groups of 16 rows (cvt_q8_0_w8.comp), so the 16 lanes of a
-// subgroup read 256 contiguous bytes at once.
+// Dense Q8_0 / Q4_K x Q8_1 matmul with the weights in registers, for GPUs without matrix cores (Xe-LPG).
+// The weights come as int8 values and f32 scales in groups of 16 rows (cvt_q8_0_w8.comp, cvt_q4_k_w8.comp with the
+// mins: MINS), so the 16 lanes of a subgroup read 256 contiguous bytes at once.
 // One lane per output row: a subgroup of S lanes does S * RW rows and S * TT tokens. The Q8_1 values of the
 // token of each lane are spread over the subgroup with constant-index broadcasts. No shared memory, no barriers.
 
@@ -30,6 +30,10 @@ layout(binding = 0) readonly buffer A { uvec4 data_a4[]; };  // [M / 16][K / 32]
 layout(binding = 1) readonly buffer B { block_q8_1_x4_packed128 data_b[]; };
 layout(binding = 2) writeonly buffer D { float data_d[]; };
 layout(binding = 3) readonly buffer AD { float data_ad[]; }; // [M / 16][K / 32][16]
+#ifdef MINS
+// Q4_K / Q5_K converted with their mins: result -= min * (d * sum) of the Q8_1 block
+layout(binding = 4) readonly buffer AM { float data_am[]; }; // [M / 16][K / 32][16]
+#endif
 
 layout(push_constant) uniform parameter {
     uint M;
@@ -96,9 +100,17 @@ void main() {
         [[unroll]] for (uint t = 0; t < TT; t++) {
             const uint ib = toks[t] * KB + kb;
             const float db = float(data_b[ib / 4].ds[ib % 4].x);
+#ifdef MINS
+            const float sb = float(data_b[ib / 4].ds[ib % 4].y);
+#endif
             [[unroll]] for (uint i = 0; i < RW; i++) {
                 const float da = data_ad[gd[i] + kb * 16];
+#ifdef MINS
+                const float dmn = data_am[gd[i] + kb * 16];
+#define SC(J) accf[i][t * S + J] += float(acci[i][t * S + J]) * da * subgroupBroadcast(db, J) - dmn * subgroupBroadcast(sb, J);
+#else
 #define SC(J) accf[i][t * S + J] += float(acci[i][t * S + J]) * da * subgroupBroadcast(db, J);
+#endif
                 SC(0) SC(1) SC(2) SC(3) SC(4) SC(5) SC(6) SC(7)
 #if S >= 16
                 SC(8) SC(9) SC(10) SC(11) SC(12) SC(13) SC(14) SC(15)
