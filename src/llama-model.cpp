@@ -1840,6 +1840,16 @@ void llama_model_base::load_prec_policy(llama_model_loader & ml) {
         }
     }
 
+    // gpt-oss: sums of the MoE down projection reach the f16 limit (65504) in the last layers, so backends that
+    // accumulate in f16 (Vulkan coopmat) give inf / nan; ask for f32 accumulators for these matmuls
+    if (arch == LLM_ARCH_OPENAI_MOE && getenv("LLAMA_GPT_OSS_DOWN_F16ACC") == nullptr) {
+        for (const auto & layer : layers) {
+            if (layer.ffn_down_exps) {
+                prec_policy.set_acc(layer.ffn_down_exps, GGML_PREC_F32);
+            }
+        }
+    }
+
     if (getenv("LLAMA_MOE_AMAX_SKIP") != nullptr) {
         LLAMA_LOG_WARN("LLAMA_MOE_AMAX_SKIP is set - the MoE amax rescaling is disabled\n");
 

@@ -124,7 +124,33 @@ pp1024 `-ub 1024 -fa 0` takes 132-157 ms per graph without the pool (Meteor Lake
 The two runs disagree by up to 24 points for the same cell, so most of this is noise; pp2048 is slightly ahead in
 both runs for most models, tg and pp512 are not. The pool also takes 2 GB of the 16 GB the GPU may use. Keep it off
 on Lunar Lake. Perplexity (README-igpu.md, 4 x 512, `-fa 0`) is identical with and without the pool; gpt-oss-20b
-gives nan from chunk 3 on in both (not the pool; Meteor Lake gives 16.24 on the same text, not looked into yet).
+gives nan from chunk 3 on in both (not the pool; f16 accumulator overflow, see "gpt-oss nan" below).
+
+### gpt-oss nan: f16 accumulators of the XMX matmul (fixed)
+
+llama-perplexity on README-igpu.md (`-c 512 --chunks 4`) gave [1]45.5 [2]18.1 [3]nan [4]nan for gpt-oss-20b
+UD-Q4_K_XL on Lunar Lake with `-fa 0` and `-fa 1`; Meteor Lake was finite. Not attention, fusion, graph optimize,
+integer dot, `-b 512` or `-ub 256` (all nan; `-ngl 0` too, the large matmuls still run on the GPU). Finite with
+`GGML_VK_DISABLE_COOPMAT=1` (15.81) or `GGML_VK_DISABLE_F16=1` (16.13) (`lunar-nan.ps1`). A probe in
+llama-perplexity that checks every tensor after it is computed (eval callback, `nan-probe`) found the first
+non-finite values in `ffn_moe_down-23` (MUL_MAT_ID, MXFP4 experts, last layer): 2 values inf, the rest of the row up
+to +-51008, max finite 64608, inputs finite and small (swiglu_oai clamps to +-7). The cooperative matrix matmul
+accumulates in f16 for quantized weights when the device has f16 accumulators (same code as upstream); the sum
+passes 65504. inf -> RMS_NORM nan -> all logits of that token nan.
+
+f32 accumulators for every MUL_MAT_ID (probe `GGML_VK_F32ACC=id`) fix it but cost 6-14% pp512 on all four models,
+for every matmul (`=all`) 6-18% (`lunar-f32acc.ps1`). The fix asks for f32 accumulation only where it is needed: the
+model's precision policy sets GGML_PREC_F32 for `ffn_down_exps` of gpt-oss (llama-model.cpp), which the Vulkan
+backend already honors (it picks the f32 accumulator pipeline). `gpt-oss-down-f32.ps1`, `-r 1`, median of 3
+alternating rounds, new / old (`LLAMA_GPT_OSS_DOWN_F16ACC=1`):
+
+| GPU | perplexity `-fa 0` | perplexity `-fa 1` | pp512 | pp2048 `-ub 1024` | tg128 |
+|---|---|---|---|---|---|
+| Lunar Lake | 16.05 / nan | 16.28 / nan | 793.9 / 788.2 | 716.1 / 731.7 | 25.2 / 23.9 |
+| Meteor Lake | 15.98 / 15.98 | 15.65 / 15.65 | 312.5 / 318.2 | 343.3 / 303.2 | 20.9 / 22.0 |
+
+Meteor Lake (no cooperative matrix) gives identical results, so its matmuls do not change; the t/s differences
+there are run-to-run noise. The nan probe finds nothing non-finite with the fix.
 
 ## Token generation, Lunar Lake
 

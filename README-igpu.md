@@ -29,6 +29,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Prefill, Xe-LPG iGPU, MoE Q2_K and Q3_K | a register matmul for MUL_MAT_ID (`mul_mmq_reg_id.comp`): tiles of 8 rows of one expert per subgroup, the Q2_K / Q3_K weights read in place (Q2_K with the scales multiplied into the 2-bit values), activations spread with subgroup broadcasts; Q2_K 1.7-2.1 -> 4.0-4.5 TOPS, Q3_K 1.4-1.9 -> 1.6-2.0. `GGML_VK_MMQID_REG=0` turns it off | measured on Meteor Lake |
 | Prefill, Xe-LPG iGPU, MoE Q2_K and Q3_K | the MoE integer dot matmul loads 2 K blocks per shared memory step (`MMQID_BK_STEP`, `GGML_VK_MMQID_BK`); Q2_K spill 864 -> 384 bytes | measured on Meteor Lake |
 | Prefill without flash attention, Xe-LPG iGPU, buffers allocated after the weights | on Meteor Lake a buffer allocated after 11-15 GB of other allocations is slow for latency-bound kernels: SOFT_MAX of the KQ matrix took 0.6-0.9 us per row instead of 0.15-0.26 (4x). `GGML_VK_EARLY_POOL_MB=<n>` allocates n MB at device init, before the weights, and places the buffers allocated once weights exist (compute buffer, KV cache, prealloc) in it; buffers that do not fit are allocated as before. Off by default (the pool always takes its RAM); the log at exit shows the peak use. Lunar Lake: no consistent gain | measured on Meteor Lake and Lunar Lake |
+| gpt-oss on GPUs with f16 cooperative matrix accumulators (Lunar Lake / Xe2) | the MoE down projection of the last layers sums past the f16 limit (65504) in the XMX matmul, which accumulates in f16 for quantized weights: inf, then nan (perplexity nan from the third 512-token chunk with `-fa 0` and `-fa 1`, also in upstream's code path). The model now asks for f32 accumulation (precision policy) for `ffn_down_exps` of gpt-oss only; Lunar Lake perplexity 16.05, pp512 / pp2048 within the noise. `LLAMA_GPT_OSS_DOWN_F16ACC=1` restores the old behavior | measured on Lunar Lake; Meteor Lake unchanged |
 | Prefill, IQ1_S / IQ1_M | integer dot MMQ shaders (`8 * (grid + delta)` is an exact int8); UD-IQ2_XXS quants also contain many IQ1_S tensors | tests pass on Meteor Lake |
 | Qwen3.5/3.6 (Gated DeltaNet) | `gated_delta_net` variant that shares each token's k/q between 16 subgroups via shared memory (Intel only) | measured |
 | Qwen3.5/3.6 prefill, Xe2 | that variant loads k/q/g/beta of 8 tokens per shared memory block, so the workgroup waits once per 8 tokens instead of every token; calls with more than 1024 tokens keep 1 token per block (slower with 8). `GGML_VK_GDN_TB=N` sets the block size | measured on Lunar Lake |
@@ -247,6 +248,10 @@ To check a lane split setting, run `MUL_MAT_ID` with the same `GGML_VK_MMVQ_ID_L
 
 On GPUs with matrix cores (e.g. Lunar Lake / Xe2) upstream uses a different matmul path, so the new MMQ shaders are
 not used there. Set `GGML_VK_DISABLE_COOPMAT=1` to exercise them anyway.
+
+Perplexity catches what the per-op tests miss: overflow of f16 accumulators in a real model (gpt-oss on Lunar Lake,
+see lunar-lake.md). A quick run on a few chunks of this README (`llama-perplexity -f README-igpu.md -c 512 --chunks 4`)
+must give a finite value with and without `-fa`.
 
 MTP and KLD checks: [docs/igpu/mtp-kld.md](docs/igpu/mtp-kld.md).
 
