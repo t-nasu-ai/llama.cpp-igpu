@@ -174,6 +174,41 @@ times scales -32..31 do not fit in int8). q3_K in Qwen3-Coder (perf logger, 2 ro
 1 subgroup 1.00-1.34. t/s within noise (pp512 339.3 vs 335.6, pp2048 227.5 vs 235.0). MUL_MAT_ID q3_K 23/23 on Meteor
 Lake (3 local cases added); lavapipe 23/23, a wrong hmask bit or a broken 2-byte aligned load fails 15.
 
+MoE IQ2_S / IQ3_S on the register kernel, tried and not kept (`mtl-moe-iq-reg.ps1`, 6ee96facd + patch, early pool
+4096 MB, `-fa 1`, perf logger). Read in place like Q2_K / Q3_K (82- and 110-byte blocks); per 32 values 4 (IQ2_S, 8
+values each) or 8 (IQ3_S, 4 each) grid lookups, signs applied as int8 (-g = ~g + 1 per byte), IQ2_S with the two
+16-value halves summed separately; grid copied into shared memory at the start (iq2s 8 KB, iq3s 2 KB) or read from
+the grid buffer. 1855 / 1783 instructions, no spill. MMQ -> register (shared grid):
+
+| op | `-ub 512` | `-ub 2048` |
+|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S, iq2_s m=512 k=2048 (gate/up) | 0.76 -> 0.80 TOPS | 1.30 -> 1.27 |
+| Qwen3.6-35B-A3B UD-IQ3_S, iq3_s m=2048 k=512 (down) | 0.85 -> 0.69 | 1.37 -> 1.13 |
+| Gemma-4 26B-A4B UD-IQ4_NL, iq3_s m=1408 k=2816 (gate/up) | 1.59 -> 0.94 | 2.08 -> 0.97 |
+
+t/s (median of 3 alternating rounds): Qwen3.6 UD-IQ3_S -5% / -11% (pp512 / pp2048 `-ub 2048`), Gemma-4 -23% / -17%,
+Qwen3.6 UD-IQ2_XXS (iq2_s down only) +5% / -6%; reading the grid from the buffer was slower still. Each lane decodes
+its row for a tile of only 8 tokens, while MMQ decodes into shared memory once and reuses it for up to 64 tokens; for
+Q2_K the decode is a few shifts, for the IQ types the grid lookups and signs cost more than the DP4a they feed.
+lavapipe MUL_MAT_ID iq2_s 8/8, iq3_s 27/27, deliberate errors failed 5 / 17. To get the IQ types faster, the decode
+has to be shared by more tokens (wider tiles, or weights converted to int8 first like the dense path).
+
+KLD check of the register matmuls against the CPU (`mtl-kld-reg.ps1`): base logits from the CPU (`-ngl 0
+--no-op-offload`, `-ub 512`), README-igpu.md and docs/igpu joined, `-c 512 --chunks 20`, `-fa 1`, early pool 4096 MB.
+Vulkan MMQ = `GGML_VK_MMQ_REG=0 GGML_VK_MMQID_REG=0`, Vulkan reg = default (dense Q8_0 / Q4_K / Q5_K / Q6_K and MoE
+Q2_K / Q3_K on the register matmul). Mean KLD / same top:
+
+| model | CPU `-ub 256` (noise floor) | Vulkan MMQ | Vulkan reg |
+|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.01105 / 94.45% | 0.01217 / 94.16% | 0.01194 / 94.49% |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.00615 / 96.02% | 0.00561 / 95.92% | 0.00578 / 96.06% |
+| gpt-oss-20b UD-Q4_K_XL | 0.00000 / 100% | 0.00363 / 96.94% | 0.00399 / 97.06% |
+
+The register matmuls are as close to the CPU as MMQ (KLD within 1-2 standard errors, same top within 0.3 points),
+so the perplexity moves seen before (Q6_K: 6.5809 MMQ, 6.6038 register on 4 x 512) are float order. Gemma-4 26B-A4B
+UD-IQ4_NL is left out (PPL about 590 on this text, CPU `-ub 256` vs `-ub 512` already KLD 0.31): on raw text a
+Gemma 4 it model is not a usable check, see [mtp-kld.md](mtp-kld.md).
+
 DP4a ceiling in a Vulkan shader (`dp4a-peak.ps1` with a test patch, not committed): a shader that runs independent
 DP4a accumulator chains in registers, dispatched with the op count of MUL_MAT 4096 x 512 x 14336. 4-32 chains per
 invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 required); with subgroup 32 it spills
