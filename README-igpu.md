@@ -235,6 +235,17 @@ at 9-15 TOPS dense; the upstream int8 XMX shader gives wrong results or is slowe
   Lunar Lake, Qwen4-35B-A3B UD-IQ3_S (27.75 GiB): pp512 421 / 435 t/s, tg128 17.8 / 18.7 t/s (`-fa 0` / `-fa 1`);
   perplexity on this README (8 x 512) 4.950 / 4.935.
 
+## Known issue: gpt-oss gives nan on Lunar Lake (Arc 140V, Xe2) with Vulkan (fixed here)
+
+Symptom: with gpt-oss-20b (MXFP4 experts) all logits of some tokens become nan; `llama-perplexity` shows `nan` from
+the third 512-token chunk of README-igpu.md, with and without `-fa`, on Vulkan devices with cooperative matrix f16
+accumulators (seen on Lunar Lake / Xe2; Meteor Lake is fine). Cause: the MoE down projection of the last layers sums
+past the f16 limit (65504) in the matmul, which accumulates in f16 for quantized weights; the same code is in
+upstream (upstream issue [#18969](https://github.com/ggml-org/llama.cpp/issues/18969) describes the same overflow on
+an Intel iGPU). This fork asks for f32 accumulation for that one matmul (88443b560), at no measurable cost. With an
+upstream build, `GGML_VK_DISABLE_COOPMAT=1` or `GGML_VK_DISABLE_F16=1` avoids it at some prefill speed. Details:
+lunar-lake.md, "gpt-oss nan".
+
 ## Correctness
 
 Every new shader is checked with `test-backend-ops` (`MUL_MAT`, `MUL_MAT_ID`, `GATED_DELTA_NET`) against the CPU backend,
@@ -256,7 +267,9 @@ not used there. Set `GGML_VK_DISABLE_COOPMAT=1` to exercise them anyway.
 
 Perplexity catches what the per-op tests miss: overflow of f16 accumulators in a real model (gpt-oss on Lunar Lake,
 see lunar-lake.md). A quick run on a few chunks of this README (`llama-perplexity -f README-igpu.md -c 512 --chunks 4`)
-must give a finite value with and without `-fa`.
+must give a finite value with and without `-fa`. Before a release the fork's matmul paths are checked against CPU
+logits with the KL divergence (`llama-perplexity --kl-divergence`, base from `-ngl 0 --no-op-offload`), with the
+paths on and off, on Meteor Lake and Lunar Lake.
 
 MTP and KLD checks: [docs/igpu/mtp-kld.md](docs/igpu/mtp-kld.md).
 

@@ -19,6 +19,7 @@ AGENTS.md and CONTRIBUTING.md are upstream's rules for contributions to ggml-org
 - Check every new shader twice: the tests pass, and a deliberate error in the shader makes them fail.
 - A packed or rewritten lookup table is also compared offline against all entries of the original, because a small error can stay inside the test tolerance.
 - Old glslc (e.g. Ubuntu 24.04) does not support GL_EXT_integer_dot_product. Use a recent glslang/shaderc.
+- Before a release: KL divergence of the Vulkan build against CPU logits on real models (`llama-perplexity --kl-divergence`, base from `-ngl 0 --no-op-offload`), with the fork's matmul paths on and off, on both GPUs. The per-op tests do not catch a small systematic error or an f16 overflow in a real model.
 
 ### Performance
 
