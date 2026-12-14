@@ -1,0 +1,80 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+// Q6_K blocks to the layout of mul_mmq_reg_q8_0 (SC16): values -32..31 as int8 [M / 16][K / 32][2][16] uvec4, and per
+// 32 values d as f32 and the two int8 scales of its halves as an int16 pair, [M / 16][K / 32][16] each. Exact.
+// A workgroup converts 16 rows x one 256-value block through shared memory. The 210-byte blocks are only 2-byte
+// aligned, so they are read as 16-bit values.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A16 { uint16_t data_a16[]; };
+layout(binding = 1) writeonly buffer W { uvec4 data_w[]; };
+layout(binding = 2) writeonly buffer WD { float data_wd[]; };
+layout(binding = 3) writeonly buffer WS { uint data_ws[]; };
+
+layout(push_constant) uniform parameter {
+    uint nb; // 256-value blocks per row
+    uint m;  // rows
+} p;
+
+const uint BH = 210 / 2; // 16-bit values per block: ql[128], qh[64], scales[16], d
+const uint BW = 53;      // words per block in shared memory (the last one holds d only)
+
+shared uint sh[16 * BW];
+
+void main() {
+    const uint kb = gl_WorkGroupID.x;
+    const uint r0 = gl_WorkGroupID.y * 16;
+    const uint tid = gl_LocalInvocationID.x;
+
+    for (uint i = tid; i < 16 * BW; i += 128) {
+        const uint rl = i / BW;
+        const uint c = i % BW;
+        const uint r = r0 + rl;
+        uint v = 0;
+        if (r < p.m) {
+            const uint h = (r * p.nb + kb) * BH + 2 * c;
+            v = uint(data_a16[h]);
+            if (2 * c + 1 < BH) {
+                v |= uint(data_a16[h + 1]) << 16;
+            }
+        }
+        sh[rl * BW + c] = v;
+    }
+    barrier();
+
+    const uint kl = tid / 16; // 32-value sub-block
+    const uint rl = tid % 16;
+    if (r0 + rl >= p.m) {
+        return;
+    }
+    const uint base = rl * BW;
+    const float d = unpackHalf2x16(sh[base + 52]).x;
+
+    // values 128 * n + 32 * part + l: low or high nibble of ql[64 * n + 32 * (part % 2) + l], bits 2 * part of
+    // qh[32 * n + l]; scale sc[8 * n + 2 * part + l / 16]
+    const uint n = kl / 4;
+    const uint part = kl % 4;
+    const uint wl = base + 16 * n + 8 * (part % 2);
+    const uint wh = base + 32 + 8 * n;
+    uint o[8];
+    [[unroll]] for (uint v = 0; v < 8; v++) {
+        const uint q = ((sh[wl + v] >> (4 * (part / 2))) & 0x0F0F0F0F) | (((sh[wh + v] >> (2 * part)) & 0x03030303) << 4);
+        // q - 32 per byte, q in 0..63
+        o[v] = ((q | 0x80808080) - 0x20202020) ^ 0x80808080;
+    }
+    const uint g = (r0 / 16) * (p.nb * 8) + kb * 8 + kl;
+    data_w[g * 32 + rl] = uvec4(o[0], o[1], o[2], o[3]);
+    data_w[g * 32 + 16 + rl] = uvec4(o[4], o[5], o[6], o[7]);
+    // scales sc[j], sc[j + 1]: j is even, so both are in one 16-bit half of a word
+    const uint j = 192 + 8 * n + 2 * part;
+    const uint s2 = (sh[base + j / 4] >> (8 * (j % 4))) & 0xFFFF;
+    const int sc0 = int(s2 << 24) >> 24;
+    const int sc1 = int(s2 << 16) >> 24;
+    data_wd[g * 16 + rl] = d;
+    data_ws[g * 16 + rl] = (uint(sc0) & 0xFFFF) | (uint(sc1) << 16);
+}

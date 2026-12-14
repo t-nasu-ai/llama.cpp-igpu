@@ -4577,6 +4577,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             // dense Q5_K: the same kernel, the converter adds the fifth bit
             ggml_vk_create_pipeline(device, device->pipeline_cvt_q5_k_w8, "cvt_q5_k_w8", cvt_q5_k_w8_len, cvt_q5_k_w8_data, "main", 4, 2 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
         }
+        // dense Q6_K: an int8 scale per 16 values, SC16 variant of the kernel
+        for (uint32_t i = 0; i < 2; i++) {
+            const uint32_t sgs = i == 0 ? 1 : 4;
+            ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_q6_k[i], i == 0 ? "mul_mmq_reg_q6_k_wg1" : "mul_mmq_reg_q6_k_wg4", mul_mmq_reg_q6_k_len, mul_mmq_reg_q6_k_data, "main", 5, 4 * sizeof(uint32_t), {32 * sgs, 16, 1}, {16 * sgs, 2, 1}, 1, false, true, 16);
+        }
+        ggml_vk_create_pipeline(device, device->pipeline_cvt_q6_k_w8, "cvt_q6_k_w8", cvt_q6_k_w8_len, cvt_q6_k_w8_data, "main", 4, 2 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
     }
     if (ggml_vk_mmqid_reg_enabled(device)) {
         // 1 row per lane, 8 rows (token, slot) per tile, 4 subgroups per workgroup
@@ -8515,17 +8521,21 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     static const bool reg_q5k_off = getenv("GGML_VK_MMQ_REG_Q5K") && atoi(getenv("GGML_VK_MMQ_REG_Q5K")) == 0;
     const bool reg_q4k = (src0->type == GGML_TYPE_Q4_K || (src0->type == GGML_TYPE_Q5_K && !reg_q5k_off)) && ctx->device->pipeline_mmq_reg_q4_k[0] && ne10 % 256 == 0;
     vk_pipeline reg_cvt_k = src0->type == GGML_TYPE_Q5_K ? ctx->device->pipeline_cvt_q5_k_w8 : ctx->device->pipeline_cvt_q4_k_w8;
+    // Q6_K: an int8 scale per 16 values, no mins
+    static const bool reg_q6k_off = getenv("GGML_VK_MMQ_REG_Q6K") && atoi(getenv("GGML_VK_MMQ_REG_Q6K")) == 0;
+    const bool reg_q6k = src0->type == GGML_TYPE_Q6_K && !reg_q6k_off && ctx->device->pipeline_mmq_reg_q6_k[0] && ne10 % 256 == 0;
     const uint64_t reg_s_sz = reg_rows * (ne10 / 32) * sizeof(float);
     const uint64_t reg_s_al = ggml_vk_align_size(reg_s_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
-    const uint64_t reg_sz = reg_q_sz + (reg_q4k ? reg_s_al + reg_s_sz : reg_s_sz);
-    const bool use_reg = ctx->device->pipeline_mmq_reg_q8_0[0] && (src0->type == GGML_TYPE_Q8_0 || reg_q4k) && quantize_y &&
+    // Q4_K / Q5_K: d * sc and dmin * m; Q6_K: d and the scales of the two halves
+    const uint64_t reg_sz = reg_q_sz + (reg_q4k || reg_q6k ? reg_s_al + reg_s_sz : reg_s_sz);
+    const bool use_reg = ctx->device->pipeline_mmq_reg_q8_0[0] && (src0->type == GGML_TYPE_Q8_0 || reg_q4k || reg_q6k) && quantize_y &&
                          !qx_needs_dequant && src0->nb[1] == ggml_row_size(src0->type, ne10) &&
                          ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
-                         ne11 >= 16 && ne10 % 32 == 0 && (reg_q4k || (ne01 * (ne10 / 32)) % 2 == 0) && ne01 <= 65535 * 16 &&
+                         ne11 >= 16 && ne10 % 32 == 0 && (reg_q4k || reg_q6k || (ne01 * (ne10 / 32)) % 2 == 0) && ne01 <= 65535 * 16 &&
                          (vk_tensor_offset(src0) + src0->view_offs) % std::max<uint64_t>(16, ctx->device->properties.limits.minStorageBufferOffsetAlignment) == 0 &&
                          stream_k_groups == 0 && !needs_64b_indexing &&
                          reg_sz <= std::min<uint64_t>(256ull << 20, ctx->device->properties.limits.maxStorageBufferRange);
-    vk_pipeline reg_pipeline = use_reg ? (reg_q4k ? ctx->device->pipeline_mmq_reg_q4_k : ctx->device->pipeline_mmq_reg_q8_0)[ne11 >= ggml_vk_mmq_reg_wg4(ctx->device) ? 1 : 0] : nullptr;
+    vk_pipeline reg_pipeline = use_reg ? (reg_q4k ? ctx->device->pipeline_mmq_reg_q4_k : reg_q6k ? ctx->device->pipeline_mmq_reg_q6_k : ctx->device->pipeline_mmq_reg_q8_0)[ne11 >= ggml_vk_mmq_reg_wg4(ctx->device) ? 1 : 0] : nullptr;
 
     const uint64_t stream_k_size = stream_k_groups != 0 ? uint64_t(stream_k_groups) * pipeline->wg_denoms[0] * pipeline->wg_denoms[1] * sizeof(float) : 0;
     const uint64_t split_k_size = use_reg ? 0 : stream_k_groups != 0 ? stream_k_size : (split_k > 1 ? d_sz * split_k : 0);
@@ -8568,7 +8578,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         }
         if (use_reg) {
             ggml_pipeline_request_descriptor_sets(ctx, reg_pipeline, 1);
-            ggml_pipeline_request_descriptor_sets(ctx, reg_q4k ? reg_cvt_k : (ne10 / 32) % 2 == 0 ? ctx->device->pipeline_cvt_q8_0_w8_tile : ctx->device->pipeline_cvt_q8_0_w8, 1);
+            ggml_pipeline_request_descriptor_sets(ctx, reg_q4k ? reg_cvt_k : reg_q6k ? ctx->device->pipeline_cvt_q6_k_w8 : (ne10 / 32) % 2 == 0 ? ctx->device->pipeline_cvt_q8_0_w8_tile : ctx->device->pipeline_cvt_q8_0_w8, 1);
         }
     }
 
@@ -8684,6 +8694,11 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             ggml_vk_dispatch_pipeline(ctx, subctx, reg_cvt_k,
                 { vk_subbuffer{ d_X, x_buf_offset, x_range }, reg_q, reg_d, reg_m }, qpc,
                 { (uint32_t)(ne10 / 256) * 128, (uint32_t)CEIL_DIV(ne01, 16), 1 });
+        } else if (reg_q6k) {
+            struct { uint32_t nb, m; } qpc = { (uint32_t)(ne10 / 256), (uint32_t)ne01 };
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_cvt_q6_k_w8,
+                { vk_subbuffer{ d_X, x_buf_offset, x_range }, reg_q, reg_d, reg_m }, qpc,
+                { (uint32_t)(ne10 / 256) * 128, (uint32_t)CEIL_DIV(ne01, 16), 1 });
         // tiles of 16 rows x 16 blocks when the rows are 4-byte aligned
         } else if ((ne10 / 32) % 2 == 0) {
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_cvt_q8_0_w8_tile,
@@ -8696,7 +8711,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         }
         ggml_vk_sync_buffers(ctx, subctx);
         struct { uint32_t M, N, K, stride_d; } pc = { (uint32_t)ne01, (uint32_t)ne11, (uint32_t)ne10, stride_d };
-        if (reg_q4k) {
+        if (reg_q4k || reg_q6k) {
             ggml_vk_dispatch_pipeline(ctx, subctx, reg_pipeline,
                 { reg_q, vk_subbuffer{ d_Y, y_buf_offset, y_range }, ggml_vk_subbuffer(ctx, d_D, d_buf_offset), reg_d, reg_m },
                 pc, { (uint32_t)ne01, (uint32_t)ne11, 1 });

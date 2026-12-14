@@ -325,6 +325,32 @@ m=512 k=2048 10.5 -> 2.2 (3.4-4.8x); 79 -> 22 ms of about 3,400 per graph, so t/
 the other three models change within the noise). gpt-oss (hidden size 2880, not a multiple of 256) stays on MMQ.
 lavapipe MUL_MAT q5_K all pass, a wrong shift of the fifth bit fails 11. `GGML_VK_MMQ_REG_Q5K=0` keeps Q5_K on MMQ.
 
+Dense Q6_K on the register kernel (`mtl-moe-iq-ops.ps1` found dense q6_K at 35-37% of the prefill of Qwen3.6-35B-A3B
+UD-IQ3_S, 2.1-2.4 TOPS on MMQ). `cvt_q6_k_w8.comp` converts exactly: values -32..31 as int8 in the 16-row groups
+(the 210-byte blocks are 2-byte aligned, so they go through shared memory as 16-bit values; -32 per byte as
+((q | 0x80808080) - 0x20202020) ^ 0x80808080), d per 32 values as f32 and the int8 scales of the two 16-value
+halves as an int16 pair. Two ways to apply a scale per 16 values were measured (`mtl-q6k-reg.ps1`, 09fd7f99b +
+patch, early pool 4096 MB, `-fa 1`; per op from the perf logger, last graph, Qwen3.6 UD-IQ3_S):
+
+| q6_K matmul | MMQ | two integer sums per 32 values, t0 * sc0 + t1 * sc1 (16-bit scales) | each half's integer sum scaled in float |
+|---|---|---|---|
+| m=8192 n=512 k=2048 | 481 ms (1.43 TOPS) | 225 (3.06) | **173 (3.97)** |
+| m=2048 n=512 k=4096 | 256 (1.34) | 123 (2.78) | **92 (3.72)** |
+| m=8192 n=2048 k=2048 | 1,454 (1.89) | 697 (3.95) | **447 (6.15)** |
+| m=4096 n=2048 k=2048 | 545 (1.89) | 252 (4.10) | **169 (6.10)** |
+| all ops, pp512 / pp2048 | 2,873 / 7,558 ms | 2,167 / 6,120 | **2,035 / 5,028** |
+
+The integer version holds two sets of sums for the whole 32 values; the float one is faster and is the one kept.
+t/s (median of 3 alternating rounds, MMQ / integer / float): Qwen3.6 UD-IQ3_S pp512 285.8 / 331.6 / 340.7, pp2048
+`-ub 2048` 326.7 / 416.9 / 432.9; Qwen3.6 UD-IQ2_XXS (fewer q6_K) pp512 353.0 / 362.0 / 351.5, pp2048 430.4 /
+463.3 / 448.6; Qwen3-Coder +-1%. Perplexity (README-igpu.md, 4 x 512) 6.5809 / 6.6119 / 6.6038: the integer and
+float versions differ from each other as much as from MMQ, so this is float order. On lavapipe the error against
+the CPU is the same for all three (about 2.4e-5 over the q6_K cases with n >= 16, from the Q8_1 activations);
+MUL_MAT q6_K 63/63, the halves' scales swapped fail 11, a bias of 31 instead of 32 fails 11. q8_0 / q4_K / q5_K
+still 107/107, 127/127, 85/85. `GGML_VK_MMQ_REG_Q6K=0` keeps Q6_K on MMQ. The laptop was on the charger at 20%
+battery; the MMQ times are lower than in `mtl-moe-iq-ops.ps1` (1.2-1.9 vs 2.1-2.4 TOPS), the comparison alternates
+settings, so it holds.
+
 ## Token generation, Meteor Lake
 
 Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;
