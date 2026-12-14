@@ -1137,9 +1137,10 @@ struct vk_device_struct {
 
     // Memory allocated at device init, before the weights. Buffers allocated after the weights are placed in
     // it (GGML_VK_EARLY_POOL_MB): on Intel iGPUs memory allocated late is slower for latency-bound kernels.
-    vk_buffer early_pool;
+    std::vector<vk_buffer> early_pool;              // blocks of early_pool_block bytes (allocation size limit)
+    size_t early_pool_block = 0;
     std::mutex early_pool_mutex;
-    std::map<size_t, size_t> early_pool_free;       // offset -> size
+    std::map<size_t, size_t> early_pool_free;       // offset -> size, offset = block * early_pool_block + offset in it
     size_t early_pool_used = 0;
     size_t early_pool_peak = 0;
     size_t early_pool_misses = 0;                   // buffers that did not fit
@@ -1195,7 +1196,7 @@ struct vk_buffer_struct {
 
     vk_device device;
 
-    // placed in device->early_pool: the range to give back, no memory of its own
+    // placed in a block of device->early_pool: the range to give back, no memory of its own
     bool pooled = false;
     size_t pool_offset = 0;
     size_t pool_size = 0;

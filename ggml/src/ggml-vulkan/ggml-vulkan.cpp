@@ -16042,14 +16042,14 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     VK_LOG_MEMORY("ggml_backend_vk_buffer_free_buffer()");
     ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *)buffer->context;
     vk_device dev = ctx->dev_buffer ? ctx->dev_buffer->device : nullptr;
-    if (dev && dev->early_pool) {
+    if (dev && !dev->early_pool.empty()) {
         std::lock_guard<std::mutex> guard(dev->early_pool_mutex);
         auto & bb = dev->backend_buffers;
         bb.erase(std::remove(bb.begin(), bb.end(), buffer), bb.end());
         if (bb.empty() && dev->early_pool_peak > 0) {
             // all backend buffers freed (model and context): report the use, to size the pool
             GGML_LOG_INFO("ggml_vulkan: early pool: peak %.0f of %.0f MB used, %zu buffers did not fit\n",
-                dev->early_pool_peak / 1048576.0, dev->early_pool->size / 1048576.0, dev->early_pool_misses);
+                dev->early_pool_peak / 1048576.0, dev->early_pool.size() * dev->early_pool_block / 1048576.0, dev->early_pool_misses);
             dev->early_pool_peak = 0;
             dev->early_pool_misses = 0;
         }
@@ -16236,7 +16236,7 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
     ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
 
     ggml_backend_buffer_t buffer = ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
-    if (ctx->device->early_pool) {
+    if (!ctx->device->early_pool.empty()) {
         std::lock_guard<std::mutex> guard(ctx->device->early_pool_mutex);
         ctx->device->backend_buffers.push_back(buffer);
     }
