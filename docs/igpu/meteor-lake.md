@@ -628,6 +628,36 @@ Qwen3-Coder pp1024 `-ub 1024 -fa 0` (perf logger, last graph): SOFT_MAX 1062 -> 
 +-5-15% (noise of single perf logger runs), sum of the ops 3404 -> 2592 ms (-24%). Off by default because the pool
 takes its RAM for the whole run.
 
+Pool size (`mtl-pool-size.ps1`, llama-perplexity on README-igpu.md and docs/igpu joined, one chunk, `-b 2048 -ub
+2048`, pool 6144 MB, one run each). A first try with 8192 MB got no pool at all: one allocation may not be that large
+(`Requested buffer size exceeds device buffer size limit`), so the pool is now allocated in blocks below
+min(maxMemoryAllocationSize, maxBufferSize), and a buffer is placed inside one block. Compute + KV as llama.cpp
+prints them, the pool's peak, and the time of the chunk off / pool (perplexity identical in all 16 cases):
+
+| model | `-c` | `-fa` | compute + KV MB | pool peak MB | did not fit | s off / pool |
+|---|---|---|---|---|---|---|
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 4096 | 0 | 3403 + 384 | 3813 | 0 | 30.9 / 19.6 (-37%) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 4096 | 1 | 1539 + 384 | 1947 | 0 | 28.6 / 25.3 (-12%) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 16384 | 0 | 1547 + 1536 | 4868 | 5 | 407.0 / 389.0 (-4%) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 16384 | 1 | 1587 + 1536 | 3147 | 0 | 366.6 / 349.2 (-5%) |
+| gpt-oss-20b UD-Q4_K_XL | 4096 | 0 | 3420 + 150 | 3609 | 0 | 22.1 / 17.8 (-19%) |
+| gpt-oss-20b UD-Q4_K_XL | 4096 | 1 | 1956 + 150 | 2146 | 0 | 15.0 / 14.9 (-1%) |
+| gpt-oss-20b UD-Q4_K_XL | 16384 | 0 | 2911 + 438 | 4937 | 0 | 318.8 / 356.6 (+12%) |
+| gpt-oss-20b UD-Q4_K_XL | 16384 | 1 | 2004 + 438 | 2482 | 0 | 92.0 / 89.9 (-2%) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 4096 | 0 | 2668 + 80 | 2831 | 0 | 17.4 / 17.0 (-3%) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 4096 | 1 | 2244 + 80 | 2396 | 0 | 17.1 / 16.3 (-4%) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 16384 | 0 | 2472 + 320 | 2887 | 0 | 97.2 / 81.5 (-16%) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 16384 | 1 | 2292 + 320 | 2684 | 0 | 108.4 / 105.2 (-3%) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 4096 | 0 | 2896 + 720 | 3673 | 0 | 18.8 / 18.8 (0%) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 4096 | 1 | 2472 + 680 | 3195 | 0 | 19.3 / 18.7 (-3%) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 16384 | 0 | 2816 + 1080 | 3960 | 0 | 106.7 / 87.4 (-18%) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 16384 | 1 | 2520 + 920 | 3483 | 0 | 121.3 / 116.0 (-4%) |
+
+The peak is the printed compute + KV plus 30-200 MB (prealloc), more where the compute buffer grows during the run
+(gpt-oss 16384 `-fa 0`: 2911 -> 4460 MB; Qwen3-Coder 16384 `-fa 0`: 5 buffers did not fit in 6 GB after it grew).
+The 3072 MB recommended first is too small for most of these. gpt-oss 16384 `-fa 0` was slower once; one run each,
+noise 5-10%.
+
 ## Long context prefill on Meteor Lake (flash attention)
 
 Qwen3.6-35B-A3B UD-IQ3_S, pp512 at depth (`-d`), default `-ub 512`, 2 alternating runs (mean), build c271846 with a
