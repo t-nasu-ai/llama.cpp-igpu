@@ -7,9 +7,10 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
-// Dense Q8_0 / Q4_K x Q8_1 matmul with the weights in registers, for GPUs without matrix cores (Xe-LPG).
+// Dense Q8_0 / Q4_K / Q5_K / Q6_K x Q8_1 matmul with the weights in registers, for GPUs without matrix cores (Xe-LPG).
 // The weights come as int8 values and f32 scales in groups of 16 rows (cvt_q8_0_w8.comp, cvt_q4_k_w8.comp with the
-// mins: MINS), so the 16 lanes of a subgroup read 256 contiguous bytes at once.
+// mins: MINS, cvt_q6_k_w8.comp with an int8 scale per 16 values: SC16), so the 16 lanes of a subgroup read 256
+// contiguous bytes at once.
 // One lane per output row: a subgroup of S lanes does S * RW rows and S * TT tokens. The Q8_1 values of the
 // token of each lane are spread over the subgroup with constant-index broadcasts. No shared memory, no barriers.
 
@@ -33,6 +34,10 @@ layout(binding = 3) readonly buffer AD { float data_ad[]; }; // [M / 16][K / 32]
 #ifdef MINS
 // Q4_K / Q5_K converted with their mins: result -= min * (d * sum) of the Q8_1 block
 layout(binding = 4) readonly buffer AM { float data_am[]; }; // [M / 16][K / 32][16]
+#endif
+#ifdef SC16
+// Q6_K: the int8 scales of the two 16-value halves as an int16 pair
+layout(binding = 4) readonly buffer AS { uint data_as[]; }; // [M / 16][K / 32][16]
 #endif
 
 layout(push_constant) uniform parameter {
@@ -68,6 +73,54 @@ void main() {
         }
     }
 
+#ifdef SC16
+    // a scale per 16 values: each half's integer sums go to the float sums with d * sc (measured faster than two
+    // integer sums per 32 values and t0 * sc0 + t1 * sc1)
+    for (uint kb = 0; kb < KB; kb++) {
+        [[unroll]] for (uint h = 0; h < 2; h++) {
+            int acci[RW][TT * S];
+            [[unroll]] for (uint i = 0; i < RW; i++) {
+                [[unroll]] for (uint j = 0; j < TT * S; j++) {
+                    acci[i][j] = 0;
+                }
+            }
+            int32_t wv[RW][4];
+            [[unroll]] for (uint i = 0; i < RW; i++) {
+                const ivec4 w4 = ivec4(data_a4[ga[i] + kb * 32 + h * 16]);
+                [[unroll]] for (uint v = 0; v < 4; v++) {
+                    wv[i][v] = w4[v];
+                }
+            }
+            [[unroll]] for (uint t = 0; t < TT; t++) {
+                const uint ib = toks[t] * KB + kb;
+                const ivec4 av = data_b[ib / 4].qs[(ib % 4) * 2 + h];
+                [[unroll]] for (uint v = 0; v < 4; v++) {
+#define BC(J) { const int32_t b = subgroupBroadcast(av[v], J); \
+                [[unroll]] for (uint i = 0; i < RW; i++) { acci[i][t * S + J] = dotPacked4x8AccSatEXT(wv[i][v], b, acci[i][t * S + J]); } }
+                    BC(0) BC(1) BC(2) BC(3) BC(4) BC(5) BC(6) BC(7)
+#if S >= 16
+                    BC(8) BC(9) BC(10) BC(11) BC(12) BC(13) BC(14) BC(15)
+#endif
+#undef BC
+                }
+            }
+            [[unroll]] for (uint t = 0; t < TT; t++) {
+                const uint ib = toks[t] * KB + kb;
+                const float db = float(data_b[ib / 4].ds[ib % 4].x);
+                [[unroll]] for (uint i = 0; i < RW; i++) {
+                    const uint s2 = data_as[gd[i] + kb * 16];
+                    const float da = data_ad[gd[i] + kb * 16] * float(bitfieldExtract(int(s2), int(16 * h), 16));
+#define SC(J) accf[i][t * S + J] += float(acci[i][t * S + J]) * da * subgroupBroadcast(db, J);
+                    SC(0) SC(1) SC(2) SC(3) SC(4) SC(5) SC(6) SC(7)
+#if S >= 16
+                    SC(8) SC(9) SC(10) SC(11) SC(12) SC(13) SC(14) SC(15)
+#endif
+#undef SC
+                }
+            }
+        }
+    }
+#else
     for (uint kb = 0; kb < KB; kb++) {
         int acci[RW][TT * S];
         [[unroll]] for (uint i = 0; i < RW; i++) {
@@ -119,6 +172,8 @@ void main() {
             }
         }
     }
+
+#endif
 
     [[unroll]] for (uint i = 0; i < RW; i++) {
         const uint row = row0 + i * S + lane;
