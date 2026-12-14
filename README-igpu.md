@@ -131,7 +131,7 @@ The charts and the upstream comparison above are from 2026-12-04. Changes since 
 | Meteor Lake | dense Q5_K with the register matmul (Q4_K converter plus the fifth bit) instead of MMQ | Qwen3-Coder-30B-A3B UD-Q2_K_XL pp1024 per op: q5_K matmuls 79 -> 22 ms per graph; t/s within the noise (few q5_K tensors) |
 | Meteor Lake | dense Q4_K with the register matmul (converted to int8 with its mins) instead of MMQ | Qwen3-Coder-30B-A3B UD-Q2_K_XL (`-ub` = p) pp512 372.2 -> 400.1 (+7.5%), pp2048 241.9 -> 250.6 (+3.6%) |
 | Meteor Lake | MoE Q2_K with the register matmul instead of MMQ | Qwen3-Coder-30B-A3B UD-Q2_K_XL (`-ub` = p) pp512 281.9 -> 354.6 (+26%), pp2048 213.8 -> 238.0 (+11%) |
-| Meteor Lake | compute buffer, KV cache and prealloc in memory allocated before the weights (`GGML_VK_EARLY_POOL_MB=3072`, opt-in) | pp2048 (`-ub 2048`, `-fa 0`): Qwen3-Coder-30B-A3B 255.6 -> 323.3 (+26%), gpt-oss-20b 239.8 -> 293.0 (+22%), Qwen3.6-35B-A3B 279.6 -> 316.2 (+13%), Gemma-4 26B-A4B 306.7 -> 342.9 (+12%; with `-fa 1` 300.1 -> 338.5); pp512 0 to +6%; tg128 unchanged; perplexity identical |
+| Meteor Lake | compute buffer, KV cache and prealloc in memory allocated before the weights (`GGML_VK_EARLY_POOL_MB=3072`, opt-in; size it to compute + KV + 512 MB) | pp2048 (`-ub 2048`, `-fa 0`): Qwen3-Coder-30B-A3B 255.6 -> 323.3 (+26%), gpt-oss-20b 239.8 -> 293.0 (+22%), Qwen3.6-35B-A3B 279.6 -> 316.2 (+13%), Gemma-4 26B-A4B 306.7 -> 342.9 (+12%; with `-fa 1` 300.1 -> 338.5); pp512 0 to +6%; tg128 unchanged; perplexity identical |
 | Lunar Lake | IQ3_S MoE mat-vec with 4 rows instead of 16 | tg128 Gemma-4 26B-A4B 23.29 -> 24.09, Qwen4-35B-A3B UD-IQ3_S 23.94 -> 24.31 |
 | Lunar Lake | dense 27B: keep `-ub 1024` (see Recommended settings) | Qwen3.8-27B pp2048 `-ub 1024` 185, `-ub 2048` 155 t/s |
 | Lunar Lake | Gated DeltaNet reads v from a contiguous copy above 512 tokens per call | GATED_DELTA_NET per call at 1024 tokens: Qwen3.8-27B 23.4 -> 15.4 ms (graph -6.6%), Qwen3.6-35B-A3B 10.9 -> 8.9 ms (graph -4.4%); pp1024 Qwen3.6 658.4 -> 689.9 t/s |
@@ -166,16 +166,19 @@ at 9-15 TOPS dense; the upstream int8 XMX shader gives wrong results or is slowe
   benchmarks. With them open, some runs of the 27B had every matmul about 3x slower (3.1-4.4 instead of 9-11 TFLOPS)
   while flash attention and the other ops kept their speed, pp2048 63.7 instead of 158 t/s; with 20 GB RAM free,
   none of 10 runs was slow. Likely the driver moving buffers in and out of the GPU's share (not checked directly).
-- Meteor Lake, models of 10 GB or more: set `GGML_VK_EARLY_POOL_MB=3072` (PowerShell: `$env:GGML_VK_EARLY_POOL_MB=3072`).
-  Buffers allocated after the weights are slow for latency-bound kernels on this GPU; with the pool, the compute
-  buffer and KV cache use memory allocated before the weights. Biggest gain with `-fa 0` and long ubatches (SOFT_MAX
-  of the KQ matrix): pp2048 `-ub 2048 -fa 0` +12-26% on four MoE models, `-fa 1` about the same except Gemma-4
-  (+13%). The pool always takes its 3 GB of RAM; at exit the log prints `early pool: peak X of Y MB used, N buffers
-  did not fit`, so size it to the peak plus some margin (a larger context or ubatch needs more). The flash
-  attention table below was measured without the pool, so `-fa 0` is now closer at short context (pp2048 `-ub 2048`:
-  Qwen3-Coder 323 / 368, gpt-oss 293 / 352, Qwen3.6 316 / 314, Gemma-4 343 / 339 t/s `-fa 0` / `-fa 1`,
-  `mtl-early-pool.ps1`). Not on Lunar Lake: SOFT_MAX is fast there without the pool, and the t/s differences were
-  within the noise (see lunar-lake.md).
+- Meteor Lake, models of 10 GB or more: set `GGML_VK_EARLY_POOL_MB` to the Vulkan0 compute buffer plus the KV
+  buffer(s) that llama.cpp prints at startup (`sched_reserve: Vulkan0 compute buffer size`, `llama_kv_cache: Vulkan0
+  KV buffer size`) plus about 512 MB, e.g. `$env:GGML_VK_EARLY_POOL_MB=4096`. Buffers allocated after the weights are
+  slow for latency-bound kernels on this GPU; with the pool, the compute buffer and KV cache use memory allocated
+  before the weights. Biggest gain with `-fa 0` (SOFT_MAX of the KQ matrix): pp2048 `-ub 2048 -fa 0` +12-26% on four
+  MoE models (`mtl-early-pool.ps1`); one 4096-token chunk with `-ub 2048 -fa 0` 3-37% less time, `-fa 1` 1-12%,
+  16384 tokens `-fa 0` 4-18% (gpt-oss once +12%, one run each; `mtl-pool-size.ps1`). With `-ub 2048` the compute
+  buffer alone is 1.5-3.4 GB, so 3 GB is often too small: what does not fit is allocated as before and gains nothing.
+  The pool always takes its RAM; at exit the log (`-lv 4` in the llama.cpp tools) prints `early pool: peak X of Y MB
+  used, N buffers did not fit`. The flash attention table below was measured without the pool, so `-fa 0` is now
+  closer at short context (pp2048 `-ub 2048`: Qwen3-Coder 323 / 368, gpt-oss 293 / 352, Qwen3.6 316 / 314, Gemma-4
+  343 / 339 t/s `-fa 0` / `-fa 1`). Not on Lunar Lake: SOFT_MAX is fast there without the pool, and the t/s
+  differences were within the noise (see lunar-lake.md).
 - Meteor Lake, flash attention: for Qwen3.6 and Gemma-4 off (`-fa 0`, f16 cache) once the context is long (from
   about 4k); with short context `-fa 1` is the same or up to 8% faster. gpt-oss: on. llama.cpp turns flash attention
   on by default, so pass `-fa 0` for long prompts with the first two. `mtl-fa-check.ps1`, 21094e517, f16 cache,

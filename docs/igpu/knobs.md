@@ -40,8 +40,9 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
   (default 1536)
 - `GGML_VK_EARLY_POOL_MB=<n>`: allocate n MB at device init, before the weights, and place the buffers allocated once
   weights exist (compute buffer, KV cache, prealloc) in it; what does not fit is allocated as before (default 0, off).
-  Meteor Lake: 3072 for models of 10 GB or more; Lunar Lake: no consistent gain, keep off. The log at exit prints
-  the peak use (llama-bench hides it).
+  Meteor Lake, models of 10 GB or more: compute buffer + KV buffers (printed at startup) + about 512 MB, e.g. 4096;
+  Lunar Lake: no consistent gain, keep off. Allocated in blocks below the device's allocation limit; a buffer must
+  fit in one block. The log at exit prints the peak use (`-lv 4`; llama-bench hides it).
 - `GGML_VK_SUBGROUP_OVERRIDE="matmul=16,!iq3_s_q8_1=8"`: subgroup size by pipeline name substring; `!` also replaces a
   size the backend already pins. Check results with `test-backend-ops` under the same setting.
 - `GGML_VK_XE_FA_NO_Q8_DECODE=1`: token generation with a q8_0 KV cache does not use the Intel flash attention decode kernels (old behavior)

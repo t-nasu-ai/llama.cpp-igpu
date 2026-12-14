@@ -223,13 +223,13 @@ void ggml_vk_early_pool_release(vk_device_struct * device, size_t offset, size_t
     auto it = fr.emplace(offset, size).first;
     // merge with the next and the previous free range
     auto next = std::next(it);
-    if (next != fr.end() && it->first + it->second == next->first) {
+    if (next != fr.end() && it->first + it->second == next->first && it->first / device->early_pool_block == next->first / device->early_pool_block) {
         it->second += next->second;
         fr.erase(next);
     }
     if (it != fr.begin()) {
         auto prev = std::prev(it);
-        if (prev->first + prev->second == it->first) {
+        if (prev->first + prev->second == it->first && prev->first / device->early_pool_block == it->first / device->early_pool_block) {
             prev->second += it->second;
             fr.erase(it);
         }
@@ -242,20 +242,27 @@ void ggml_vk_early_pool_init(vk_device& device) {
     if (mb == 0) {
         return;
     }
-    try {
-        device->early_pool = ggml_vk_create_buffer_device(device, mb * 1048576);
-    } catch (const vk::SystemError& e) {
-        GGML_LOG_WARN("ggml_vulkan: early pool of %zu MB not allocated\n", mb);
-        return;
-    }
+    // in blocks no larger than one allocation may be; a buffer must fit in one block
+    const size_t limit = std::min<uint64_t>(device->max_memory_allocation_size, device->max_buffer_size) / 1048576 * 1048576;
+    const size_t total = mb * 1048576;
+    const size_t nblk = (total + limit - 1) / limit;
+    device->early_pool_block = (total + nblk - 1) / nblk / 1048576 * 1048576;
     device->early_pool_free.clear();
-    device->early_pool_free.emplace(0, device->early_pool->size);
-    GGML_LOG_INFO("ggml_vulkan: early pool of %zu MB for buffers allocated after the weights\n", mb);
+    for (size_t i = 0; i < nblk; i++) {
+        try {
+            device->early_pool.push_back(ggml_vk_create_buffer_device(device, device->early_pool_block));
+        } catch (const vk::SystemError& e) {
+            break;
+        }
+        device->early_pool_free.emplace(i * device->early_pool_block, device->early_pool_block);
+    }
+    GGML_LOG_INFO("ggml_vulkan: early pool of %zu MB in %zu block(s) of %zu MB for buffers allocated after the weights\n",
+        device->early_pool.size() * device->early_pool_block / 1048576, device->early_pool.size(), device->early_pool_block / 1048576);
 }
 
 // Once weights exist, place device buffers in the early pool (first fit), nullptr if it does not fit
 static vk_buffer ggml_vk_create_buffer_pooled(vk_device& device, size_t size) {
-    if (!device->early_pool || size == 0) {
+    if (device->early_pool.empty() || size == 0) {
         return nullptr;
     }
     std::lock_guard<std::mutex> guard(device->early_pool_mutex);
@@ -292,17 +299,19 @@ static vk_buffer ggml_vk_create_buffer_pooled(vk_device& device, size_t size) {
             fr.emplace(off + req.size, r_off + r_size - off - req.size);
         }
 
+        const vk_buffer & blk = device->early_pool[off / device->early_pool_block];
+        const size_t boff = off % device->early_pool_block;
         vk_buffer buf = std::make_shared<vk_buffer_struct>();
         buf->buffer = vkbuf;
-        buf->device_memory = device->early_pool->device_memory;
-        buf->memory_property_flags = device->early_pool->memory_property_flags;
-        buf->ptr = device->early_pool->ptr ? (uint8_t *)device->early_pool->ptr + off : nullptr;
+        buf->device_memory = blk->device_memory;
+        buf->memory_property_flags = blk->memory_property_flags;
+        buf->ptr = blk->ptr ? (uint8_t *)blk->ptr + boff : nullptr;
         buf->pooled = true;
         buf->pool_offset = off;
         buf->pool_size = req.size;
         device->early_pool_used += req.size;
         device->early_pool_peak = std::max(device->early_pool_peak, device->early_pool_used);
-        device->device.bindBufferMemory(buf->buffer, buf->device_memory, off);
+        device->device.bindBufferMemory(buf->buffer, buf->device_memory, boff);
         buf->device = device;
         buf->size = size;
         if (device->buffer_device_address) {
