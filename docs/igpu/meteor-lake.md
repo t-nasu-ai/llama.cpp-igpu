@@ -225,6 +225,13 @@ cap stays 256 MB. Break-even is near 1024 tokens, so `GGML_VK_MMQID_W8_MIN_TOKEN
 once (test build with the cap in KB); a wrong shift of a 2-byte aligned block, one scale for both halves, and no
 expert offset in steps fail.
 
+MoE IQ4_NL on the same path, tried and not kept (`mtl-moe-iq4nl-w8.ps1`, Gemma-4 26B-A4B UD-IQ4_NL, iq4_nl down m=2816
+k=704, both sides with iq3_s on w8). The table values fit int8 and d is the scale, so only a converter was added
+(32-value blocks, 413 instructions). Per op (perf logger): pp512 10.4 -> 14.2 ms, pp2048 30.7 -> 30.8 ms (MMQ 2.1
+TOPS); t/s -3.4% / -2.1% / +0.6% at pp512 / pp1024 / pp2048. With k=704 a tile has only 22 steps of 32 values, so the
+register kernel does little work per tile, while MMQ is already at 2.1 TOPS here. MoE IQ2_XXS (Qwen3.6 UD-IQ2_XXS
+gate/up, MMQ 2.4 TOPS at pp2048) is not tried: the estimate is the same time as MMQ.
+
 KLD check of the register matmuls against the CPU (`mtl-kld-reg.ps1`): base logits from the CPU (`-ngl 0
 --no-op-offload`, `-ub 512`), README-igpu.md and docs/igpu joined, `-c 512 --chunks 20`, `-fa 1`, early pool 4096 MB.
 Vulkan MMQ = `GGML_VK_MMQ_REG=0 GGML_VK_MMQID_REG=0`, Vulkan reg = default (dense Q8_0 / Q4_K / Q5_K / Q6_K and MoE
