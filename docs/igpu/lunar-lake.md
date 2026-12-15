@@ -498,3 +498,23 @@ left out, 93 cases fail.
 - Lane split helps IQ3_S but makes IQ4_NL slower (k=704 down: 202 -> 245 us at 4 lanes, 349 us at 2),
   probably because neighbouring lanes then read different rows.
 - `MUL_MAT_ADD` timings in the perf logger sometimes jump 2-3x without any change in wall time; treat that line with care.
+
+## Release check: KLD against CPU logits (Lunar Lake)
+
+`lunar-kld-release.ps1`, af75c79c4, README-igpu.md and docs/igpu joined, `-c 512`, `-fa 1`, base from the CPU (`-ngl 0
+--no-op-offload`, `-ub 512`, 20 chunks). Prefill `-ub 512` (20 chunks) with the fork's prefill changes on and off
+(`GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT=1 GGML_VK_GDN_TB=1 GGML_VK_GDN_COPY_V=-1`); decode `-ub 1`, so every matmul is a
+mat-vec (6 chunks), with the fork's MMVQ selection, upstream's (`GGML_VK_XE2_MMVQ_LEGACY=1
+GGML_VK_XE2_FA_PH2_OLD_SHAPE=1`) and no MMVQ (`GGML_VK_DISABLE_MMVQ=1`). Mean KLD (same top):
+
+| model | CPU `-ub 256` | prefill fork / off | decode fork / off / no MMVQ |
+|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.0124 (94.2%) | 0.0123 (94.0%) / 0.0126 (93.6%) | 0.0126 (95.2%) / 0.0118 (94.7%) / 0.0106 (95.0%) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.0070 (95.6%) | 0.0066 (95.5%) / same | 0.0061 (96.6%) / 0.0062 (96.5%) / 0.0058 (96.7%) |
+| gpt-oss-20b UD-Q4_K_XL | 0 (99.98%) | 0.0075 (95.4%) / same | 0.0042 (96.6%) / 0.0051 (96.3%) / 0.0049 (96.5%) |
+| Qwen3.8-27B UD-Q3_K_XL | 0 (100%) | 0.0041 (95.1%) / 0.0042 (94.9%) | 0.0037 (96.3%) / 0.0034 (96.7%) / 0.0035 (96.4%) |
+
+No nan (gpt-oss with its f32 down projection). The fork's runs are within 1-2 standard errors of the runs without its
+changes; Qwen3.6 decode with MMVQ is 0.002 above the f16 mat-vec, as expected from the q8_1 activations, with the
+highest same top. Qwen3-Coder and gpt-oss use neither the QK split nor Gated DeltaNet, so their prefill runs are
+identical. Gemma 4 it is left out (see mtp-kld.md).

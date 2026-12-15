@@ -271,7 +271,8 @@ Perplexity catches what the per-op tests miss: overflow of f16 accumulators in a
 see lunar-lake.md). A quick run on a few chunks of this README (`llama-perplexity -f README-igpu.md -c 512 --chunks 4`)
 must give a finite value with and without `-fa`. Before a release the fork's matmul paths are checked against CPU
 logits with the KL divergence (`llama-perplexity --kl-divergence`, base from `-ngl 0 --no-op-offload`), with the
-paths on and off, on Meteor Lake and Lunar Lake.
+paths on and off, on Meteor Lake and Lunar Lake. Last check: af75c79c4, both GPUs within 1-2 standard errors of the
+runs without the fork's paths, no nan (meteor-lake.md, lunar-lake.md).
 
 MTP and KLD checks: [docs/igpu/mtp-kld.md](docs/igpu/mtp-kld.md).
 
