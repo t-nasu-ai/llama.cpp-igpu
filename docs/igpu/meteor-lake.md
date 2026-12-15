@@ -248,6 +248,16 @@ so the perplexity moves seen before (Q6_K: 6.5809 MMQ, 6.6038 register on 4 x 51
 UD-IQ4_NL is left out (PPL about 590 on this text, CPU `-ub 256` vs `-ub 512` already KLD 0.31): on raw text a
 Gemma 4 it model is not a usable check, see [mtp-kld.md](mtp-kld.md).
 
+Release check with `-ub 2048` (`mtl-kld-w8.ps1`, af75c79c4, 20 chunks, `-b 2048 -ub 2048` so every MoE matmul sees
+2048 tokens and the MoE IQ2_S / IQ3_S int8 path runs). Mean KLD / same top against the CPU:
+
+| model | CPU `-ub 256` (noise floor) | default (w8 on) | w8 off | MMQ (all register matmuls off) |
+|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.01237 / 94.18% | 0.01261 / 94.10% | 0.01281 / 93.78% | 0.01334 / 93.82% |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 0.01138 / 94.88% | 0.01397 / 94.37% | 0.01382 / 94.31% | 0.01317 / 94.55% |
+
+The int8 path is as close to the CPU as MMQ (differences within 1-2 standard errors), no nan.
+
 DP4a ceiling in a Vulkan shader (`dp4a-peak.ps1` with a test patch, not committed): a shader that runs independent
 DP4a accumulator chains in registers, dispatched with the op count of MUL_MAT 4096 x 512 x 14336. 4-32 chains per
 invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 required); with subgroup 32 it spills
