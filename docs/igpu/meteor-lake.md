@@ -193,6 +193,38 @@ Q2_K the decode is a few shifts, for the IQ types the grid lookups and signs cos
 lavapipe MUL_MAT_ID iq2_s 8/8, iq3_s 27/27, deliberate errors failed 5 / 17. To get the IQ types faster, the decode
 has to be shared by more tokens (wider tiles, or weights converted to int8 first like the dense path).
 
+MoE IQ2_S / IQ3_S converted to int8 first, kept for 1536 tokens and more (`mtl-moe-iq-w8*.ps1`, early pool 4096 MB,
+`-fa 1`). `cvt_iq_w8.comp` writes the grid values with their signs as int8 in the 16-row layout of the dense register
+matmul, and per 32 values one uint (dd as f16 and the two 4-bit scales, the kernel rebuilds dd * (2s + 1) exactly):
+1.125 bytes per weight. `mul_mmq_reg_id_w8` then runs the MoE register kernel on it (8-row tiles, 417 instructions,
+no spill). Every matmul converts again, as many experts at a time as fit in `GGML_VK_MMQID_W8_MB` (256: Qwen3.6 2
+steps, Gemma-4 iq3_s 3); tiles of the other experts return at once. Per op (perf logger, the conversion is w8 minus
+w8 without it):
+
+| op | MMQ | w8 matmul only | conversion |
+|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S iq2_s m=512 k=2048, pp512 | 8.4 ms | 2.6 ms (3.2 TOPS) | 7.8 ms |
+| same, pp2048 `-ub 2048` | 20.3 ms | 7.6 ms (4.0-4.5 TOPS) | 7.4 ms |
+| Gemma-4 26B-A4B UD-IQ4_NL iq3_s m=1408 k=2816, pp512 | 22.5 ms | 7.8 ms (3.6-4.2 TOPS) | 15.0 ms |
+| same, pp2048 `-ub 2048` | 61.0 ms | 32.6 ms (4.0-4.3 TOPS) | 12.0 ms |
+
+The conversion runs at 51-66 GB/s, as fast as the other bandwidth-bound kernels on this GPU, and costs the same for
+any number of tokens. The first version (two f32 scales, 16-bit reads, grid from the buffer) took 10-19 ms at about
+42 GB/s. t/s, 5 alternating rounds, w8 forced from 0 tokens (`-ub` = p):
+
+| model | pp512 | pp1024 | pp2048 |
+|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 311.9 -> 267.3 (-14%) | 379.7 -> 370.1 (-2.5%) | 402.8 -> 439.9 (+9.2%) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 341.4 -> 316.7 (-7.2%) | 349.6 -> 361.2 (+3.3%) | 330.4 -> 359.9 (+8.9%) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS (iq2_s down only) | 346.7 -> 328.4 (-5.3%) | 409.1 -> 398.2 (-2.7%) | 424.0 -> 423.2 (0%) |
+
+In steps of 256 MB was as fast as all experts at once (1024 MB: Qwen3.6 pp2048 +5.2%, Gemma-4 +6.2%), so the default
+cap stays 256 MB. Break-even is near 1024 tokens, so `GGML_VK_MMQID_W8_MIN_TOKENS` defaults to 1536: with the default
+`-ub 512` nothing changes, the gain needs `-ub 2048` (see README-igpu.md, MoE models). Perplexity Qwen3.6 UD-IQ3_S
+4 x 512: 6.8816 MMQ, 6.8455 w8. lavapipe: MUL_MAT_ID iq2_s 8/8, iq3_s 27/27 with 1, 2, 4 experts per step and all at
+once (test build with the cap in KB); a wrong shift of a 2-byte aligned block, one scale for both halves, and no
+expert offset in steps fail.
+
 KLD check of the register matmuls against the CPU (`mtl-kld-reg.ps1`): base logits from the CPU (`-ngl 0
 --no-op-offload`, `-ub 512`), README-igpu.md and docs/igpu joined, `-c 512 --chunks 20`, `-fa 1`, early pool 4096 MB.
 Vulkan MMQ = `GGML_VK_MMQ_REG=0 GGML_VK_MMQID_REG=0`, Vulkan reg = default (dense Q8_0 / Q4_K / Q5_K / Q6_K and MoE
