@@ -4466,6 +4466,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // 1 row per lane, 8 rows (token, slot) per tile, 4 subgroups per workgroup
         ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_id_q2_k, "mul_mmq_reg_id_q2_k", mul_mmq_reg_id_q2_k_len, mul_mmq_reg_id_q2_k_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), {64, 8, 1}, {64, 1}, 1, false, true, 16);
         ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_id_q3_k, "mul_mmq_reg_id_q3_k", mul_mmq_reg_id_q3_k_len, mul_mmq_reg_id_q3_k_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), {64, 8, 1}, {64, 1}, 1, false, true, 16);
+        // IQ2_S / IQ3_S: converted to int8 per matmul (GGML_VK_MMQID_W8=0: MMQ)
+        if (!(getenv("GGML_VK_MMQID_W8") && atoi(getenv("GGML_VK_MMQID_W8")) == 0)) {
+            ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_id_w8, "mul_mmq_reg_id_w8", mul_mmq_reg_id_w8_len, mul_mmq_reg_id_w8_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), {64, 8, 1}, {64, 1}, 1, false, true, 16);
+            ggml_vk_create_pipeline(device, device->pipeline_cvt_iq2_s_w8, "cvt_iq2_s_w8", cvt_iq2_s_w8_len, cvt_iq2_s_w8_data, "main", 3, 3 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
+            ggml_vk_create_pipeline(device, device->pipeline_cvt_iq3_s_w8, "cvt_iq3_s_w8", cvt_iq3_s_w8_len, cvt_iq3_s_w8_data, "main", 3, 3 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
+        }
     }
 #endif
 
@@ -9687,6 +9693,23 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         ggml_vk_dim01_contiguous(src0) && ne10 % 256 == 0 && ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ctx->device->pipeline_mmq_reg_id_q3_k;
     }
+    // MoE IQ2_S / IQ3_S: experts converted to int8 (1.125 bytes per weight) into prealloc_x, then the register matmul,
+    // as many experts at a time as fit in GGML_VK_MMQID_W8_MB (default 256); from GGML_VK_MMQID_W8_MIN_TOKENS tokens
+    // (default 1536; Xe-LPG: the conversion costs as much as the matmul saves at about 1024 tokens)
+    static const uint64_t w8_cap = (getenv("GGML_VK_MMQID_W8_MB") ? strtoull(getenv("GGML_VK_MMQID_W8_MB"), nullptr, 10) : 256) << 20;
+    static const uint64_t w8_min_tokens = getenv("GGML_VK_MMQID_W8_MIN_TOKENS") ? strtoull(getenv("GGML_VK_MMQID_W8_MIN_TOKENS"), nullptr, 10) : 1536;
+    vk_pipeline w8_cvt = src0->type == GGML_TYPE_IQ2_S ? ctx->device->pipeline_cvt_iq2_s_w8 :
+                               src0->type == GGML_TYPE_IQ3_S ? ctx->device->pipeline_cvt_iq3_s_w8 : nullptr;
+    const uint64_t w8_exp_sz = ne01 * ne10 + ne01 * ne10 / 8;
+    const uint64_t w8_cap_eff = std::min<uint64_t>(w8_cap, ctx->device->properties.limits.maxStorageBufferRange);
+    const uint64_t w8_n = std::max<uint64_t>(1, std::min<uint64_t>(n_as, w8_cap_eff / w8_exp_sz)); // experts per step
+    const uint64_t w8_sz = w8_n * w8_exp_sz;
+    const bool use_w8 = w8_cvt && ctx->device->pipeline_mmq_reg_id_w8 && quantize_y && !qx_needs_dequant && ne12 >= w8_min_tokens &&
+                        ggml_is_contiguous(src0) && ne10 % 256 == 0 && ne01 % 16 == 0 &&
+                        w8_sz <= w8_cap_eff;
+    if (use_w8) {
+        pipeline = ctx->device->pipeline_mmq_reg_id_w8;
+    }
 
     const uint32_t bn = pipeline->wg_denoms[1];
     const uint64_t max_tiles = ggml_vk_mul_mat_id_max_tiles(n_as, nei0 * nei1, bn);
@@ -9765,9 +9788,17 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             ctx->prealloc_size_split_k = expert_data_size;
             ggml_vk_preallocate_buffers(ctx, subctx);
         }
+        if (use_w8 && ctx->prealloc_size_x < w8_sz) {
+            ctx->prealloc_size_x = w8_sz;
+            ggml_vk_preallocate_buffers(ctx, subctx);
+        }
 
         // Request descriptor sets
-        ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+        const uint32_t w8_steps = use_w8 ? (uint32_t)CEIL_DIV(n_as, w8_n) : 1;
+        ggml_pipeline_request_descriptor_sets(ctx, pipeline, w8_steps);
+        if (use_w8) {
+            ggml_pipeline_request_descriptor_sets(ctx, w8_cvt, w8_steps);
+        }
         if (qx_needs_dequant) {
             ggml_pipeline_request_descriptor_sets(ctx, to_fp16_vk_0, 1);
         }
@@ -9896,9 +9927,15 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
             ctx->prealloc_y_last_k_padded = false;
         }
     }
+    const vk_buffer d_Qx_w8 = d_Qx;
+    const uint64_t qx_buf_offset_w8 = qx_buf_offset;
+    if (use_w8) {
+        d_X = ctx->prealloc_x;
+        x_buf_offset = 0;
+    }
     ggml_vk_sync_buffers(ctx, subctx);
 
-    const uint64_t x_range = qx_needs_dequant ? x_sz : ggml_nbytes(src0);
+    const uint64_t x_range = use_w8 ? w8_sz : qx_needs_dequant ? x_sz : ggml_nbytes(src0);
     const uint64_t y_range = (qy_needs_dequant || quantize_y) ? y_sz : ggml_nbytes(src1);
 
     uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
@@ -9914,6 +9951,30 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }
 
     // compute
+    if (use_w8) {
+        // per step: convert experts e0 .. e0 + n - 1, then the matmul of their tiles (stride_a = e0, batch_stride_a = n)
+        for (uint64_t e0 = 0; e0 < n_as; e0 += w8_n) {
+            const uint64_t n = std::min<uint64_t>(w8_n, n_as - e0);
+            if (e0 > 0) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            const uint64_t groups = n * ne01 / 16;
+            struct { uint32_t nb, m, r_off; } cpc = { (uint32_t)(ne10 / 256), (uint32_t)(n * ne01), (uint32_t)(e0 * ne01) };
+            ggml_vk_dispatch_pipeline(ctx, subctx, w8_cvt,
+                { vk_subbuffer{ d_Qx_w8, qx_buf_offset_w8, ggml_nbytes(src0) }, vk_subbuffer{ ctx->prealloc_x, 0, n * ne01 * ne10 },
+                  vk_subbuffer{ ctx->prealloc_x, n * ne01 * ne10, n * ne01 * ne10 / 8 } }, cpc,
+                { (uint32_t)std::min<uint64_t>(groups, 65535) * 128, (uint32_t)CEIL_DIV(groups, 65535), 1 });
+            ggml_vk_sync_buffers(ctx, subctx);
+            ggml_vk_matmul_id(
+                ctx, subctx, pipeline,
+                { d_X, 0, n * w8_exp_sz }, { d_Y, y_buf_offset, y_range },
+                { d_D, d_buf_offset, d_sz }, vk_subbuffer(d_ids), expert_count_buf,
+                ne01, ne21, ne10, (uint32_t)e0, stride_b_y, ne01,
+                (uint32_t)n, stride_batch_y, ne20*ne21,
+                n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), ne11, row_ids_offset, max_tiles
+            );  // NOLINT
+        }
+    } else {
     ggml_vk_matmul_id(
         ctx, subctx, pipeline,
         { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
@@ -9922,8 +9983,9 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         stride_batch_x, stride_batch_y, ne20*ne21,
         n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), ne11, row_ids_offset, max_tiles
     );  // NOLINT
+    }
 
-    if (x_non_contig || qx_needs_dequant) {
+    if (x_non_contig || qx_needs_dequant || use_w8) {
         ctx->prealloc_x_need_sync = true;
     }
     if (y_needs_reformat || quantize_y) {

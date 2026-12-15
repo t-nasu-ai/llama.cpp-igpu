@@ -1,0 +1,129 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// IQ2_S / IQ3_S blocks of some experts to the int8 layout of mul_mmq_reg_id (W8): the grid values with their signs
+// as int8 [rows / 16][K / 32][2][16] uvec4, then per 32 values one uint in the same order [rows / 16][K / 32][16]:
+// dd as f16 and the two 4-bit scales s0, s1 in bits 16-23 and 24-31, scale of each 16 values dd * (2s + 1)
+// (IQ2_S: dd = d / 8, IQ3_S: dd = d, s0 = s1). Rows are counted over the experts (row + expert * M), from r_off.
+// A workgroup converts 16 rows over all of K, one 256-value block at a time through shared memory; the grid is
+// copied into shared memory once. The blocks are 2-byte aligned: read as aligned words and shifted.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { uint data_a[]; };
+layout(binding = 1) writeonly buffer W { uvec4 data_w[]; };
+layout(binding = 2) writeonly buffer WS { uint data_ws[]; };
+// grid tables at IQ_GRID_BINDING (see vk_iq_grids)
+layout(binding = 12) readonly buffer IQGrid { uint iq_grid[]; };
+
+layout(push_constant) uniform parameter {
+    uint nb; // 256-value blocks per row
+    uint m;     // rows to convert
+    uint r_off; // first row
+} p;
+
+#if defined(DATA_A_IQ2_S)
+const uint BB = 82;  // d, qs[32], signs[32], qh[8], scales[8]
+const uint BW = 21;
+const uint GRID_OFF = 18432 / 4; // 8 bytes per entry
+const uint GRID_N = 2048;
+#else
+const uint BB = 110; // d, qs[64], qh[8], signs[32], scales[4]
+const uint BW = 28;
+const uint GRID_OFF = 27648 / 4; // 4 bytes per entry
+const uint GRID_N = 512;
+#endif
+
+shared uint sh[16 * BW];
+shared uint grid[GRID_N];
+
+uint sh_u8(const uint base, const uint o) {
+    return (sh[base + o / 4] >> (8 * (o % 4))) & 0xFF;
+}
+
+uint sh_u32(const uint base, const uint o) {
+    const uint s = 8 * (o % 4);
+    const uint w = base + o / 4;
+    return s == 0 ? sh[w] : (sh[w] >> s) | (sh[w + 1] << (32 - s));
+}
+
+// 4 values of a grid entry with 4 sign bits: -g per byte is ~g + 1 (no carry, g > 0)
+uint apply_signs(const uint g, const uint nib) {
+    const uint m = ((nib * 0x00204081u) & 0x01010101u) * 0xFFu;
+    return (g ^ m) + (m & 0x01010101u);
+}
+
+void main() {
+    const uint rg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    const uint r0 = rg * 16;
+    if (r0 >= p.m) {
+        return;
+    }
+    const uint tid = gl_LocalInvocationID.x;
+    [[unroll]] for (uint i = 0; i < GRID_N / 128; i++) {
+        grid[i * 128 + tid] = iq_grid[GRID_OFF + i * 128 + tid];
+    }
+
+    const uint ib = tid / 16; // 32-value sub-block
+    const uint rl = tid % 16;
+    const uint base = rl * BW;
+
+    for (uint kb = 0; kb < p.nb; kb++) {
+        barrier();
+        for (uint i = tid; i < 16 * BW; i += 128) {
+            const uint l = i / BW;
+            const uint c = i % BW;
+            uint v = 0;
+            if (r0 + l < p.m) {
+                const uint o = ((p.r_off + r0 + l) * p.nb + kb) * BB + 4 * c; // byte, even
+                const uint w = o / 4;
+                v = data_a[w];
+                if ((o % 4) != 0) {
+                    v = (v >> 16) | (4 * c + 2 < BB ? data_a[w + 1] << 16 : 0);
+                }
+            }
+            sh[l * BW + c] = v;
+        }
+        barrier();
+        if (r0 + rl >= p.m) {
+            continue;
+        }
+
+        const float d = unpackHalf2x16(sh[base]).x;
+        uint o[8];
+        uint su;
+#if defined(DATA_A_IQ2_S)
+        const uint qsw = sh_u32(base, 2 + 4 * ib);
+        const uint sgw = sh_u32(base, 34 + 4 * ib);
+        const uint qhb = sh_u8(base, 66 + ib);
+        const uint scb = sh_u8(base, 74 + ib);
+        su = (packHalf2x16(vec2(d * 0.125, 0.0)) & 0xFFFF) | ((scb & 0xF) << 16) | ((scb >> 4) << 24);
+        [[unroll]] for (uint l = 0; l < 4; l++) {
+            const uint idx = ((qsw >> (8 * l)) & 0xFF) | ((qhb << (8 - 2 * l)) & 0x300);
+            const uint sb = (sgw >> (8 * l)) & 0xFF;
+            o[2 * l + 0] = apply_signs(grid[2 * idx + 0], sb & 0xF);
+            o[2 * l + 1] = apply_signs(grid[2 * idx + 1], sb >> 4);
+        }
+#else
+        const uint qs0 = sh_u32(base, 2 + 8 * ib);
+        const uint qs1 = sh_u32(base, 6 + 8 * ib);
+        const uint qhb = sh_u8(base, 66 + ib);
+        const uint sgw = sh_u32(base, 74 + 4 * ib);
+        const uint s = (sh_u8(base, 106 + ib / 2) >> (4 * (ib % 2))) & 0xF;
+        su = (sh[base] & 0xFFFF) | (s << 16) | (s << 24);
+        [[unroll]] for (uint l = 0; l < 4; l++) {
+            const uint qw = l < 2 ? qs0 : qs1;
+            const uint idx1 = ((qw >> (16 * (l % 2))) & 0xFF) | ((qhb << (8 - 2 * l)) & 256);
+            const uint idx2 = ((qw >> (16 * (l % 2) + 8)) & 0xFF) | ((qhb << (7 - 2 * l)) & 256);
+            const uint sb = (sgw >> (8 * l)) & 0xFF;
+            o[2 * l + 0] = apply_signs(grid[idx1], sb & 0xF);
+            o[2 * l + 1] = apply_signs(grid[idx2], sb >> 4);
+        }
+#endif
+        const uint g = rg * (p.nb * 8) + kb * 8 + ib;
+        data_w[g * 32 + rl] = uvec4(o[0], o[1], o[2], o[3]);
+        data_w[g * 32 + 16 + rl] = uvec4(o[4], o[5], o[6], o[7]);
+        data_ws[g * 16 + rl] = su;
+    }
+}

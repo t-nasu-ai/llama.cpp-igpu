@@ -1020,6 +1020,9 @@ void process_shaders() {
     string_to_spv("mul_mmq_reg_q8_0", "mul_mmq_reg_q8_0.comp", {});
     string_to_spv("mul_mmq_reg_id_q2_k", "mul_mmq_reg_id.comp", {});
     string_to_spv("mul_mmq_reg_id_q3_k", "mul_mmq_reg_id.comp", {{"DATA_A_Q3_K", "1"}});
+    string_to_spv("mul_mmq_reg_id_w8", "mul_mmq_reg_id.comp", {{"W8", "1"}});
+    string_to_spv("cvt_iq2_s_w8", "cvt_iq_w8.comp", {{"DATA_A_IQ2_S", "1"}});
+    string_to_spv("cvt_iq3_s_w8", "cvt_iq_w8.comp", {{"DATA_A_IQ3_S", "1"}});
     string_to_spv("cvt_q8_0_w8", "cvt_q8_0_w8.comp", {});
     string_to_spv("cvt_q8_0_w8_tile", "cvt_q8_0_w8.comp", {{"TILE", "1"}});
     string_to_spv("mul_mmq_reg_q4_k", "mul_mmq_reg_q8_0.comp", {{"MINS", "1"}});

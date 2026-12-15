@@ -29,6 +29,12 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
   (default: 2 for Q2_K / Q3_K on Xe-LPG iGPUs, 1 otherwise)
 - `GGML_VK_MMQID_REG=0` / `=1`: MoE Q2_K / Q3_K prefill with the register matmul (weights read in place) off / on (default:
   on for Xe-LPG iGPUs only; needs integer dot and subgroup size 16)
+- `GGML_VK_MMQID_W8=0`: MoE IQ2_S / IQ3_S prefill converted to int8 for the register matmul off (default: on where
+  `GGML_VK_MMQID_REG` is on)
+- `GGML_VK_MMQID_W8_MB=<n>`: MB of converted weights per step; as many experts as fit are converted at a time
+  (default: 256)
+- `GGML_VK_MMQID_W8_MIN_TOKENS=<n>`: tokens from which MoE IQ2_S / IQ3_S use the int8 conversion, MMQ below (default:
+  1536)
 - `GGML_VK_MMQ_IL=0` / `=1`: interleaved DP4a chains in the dense Q8_0 integer dot matmul off / on (default: on for
   Xe-LPG iGPUs only)
 - `GGML_VK_MMQ_SWZ=<g>`: tile order of the dense integer dot matmul: each tile of A (weights) does g tiles of B one
