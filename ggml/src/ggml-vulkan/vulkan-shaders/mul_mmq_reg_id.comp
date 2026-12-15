@@ -13,6 +13,9 @@
 // place (Q2_K is 84 bytes, read as uints; Q3_K 110 bytes, 2-byte aligned; no conversion). The activations go over
 // the subgroup with constant-index broadcasts, the unused rows of a tile are skipped, the Q2_K scales are multiplied
 // into the 2-bit values. Xe-LPG: RW 1; Q2_K no spill, Q3_K 224 B; RW 2 spills 3 KB.
+// W8: IQ2_S / IQ3_S converted first by cvt_iq_w8 (int8 [rows / 16][K / 32][2][16] uvec4, then per 32 values a uint
+// with dd as f16 and two 4-bit scales, dd * (2s + 1) per 16 values); M is a multiple of 16. Only the experts
+// stride_a .. stride_a + batch_stride_a - 1 are converted, tiles of other experts return.
 
 #define S 16
 #define TOKS 8 // rows (token, slot) per tile; lanes 8-15 hold copies and are not broadcast
@@ -27,6 +30,8 @@ struct block_q8_1_x4_packed128 {
 
 layout(binding = 0) readonly buffer A { uint data_a[]; };
 layout(binding = 0) readonly buffer A16 { uint16_t data_a16[]; };
+layout(binding = 0) readonly buffer AW { ivec4 data_aw[]; };
+layout(binding = 0) readonly buffer AU { uint data_au[]; };
 layout(binding = 1) readonly buffer B { block_q8_1_x4_packed128 data_b[]; };
 layout(binding = 2) writeonly buffer D { float data_d[]; };
 layout(binding = 3) readonly buffer IDS { int data_ids[]; };
@@ -69,6 +74,11 @@ void main() {
     }
     const uint expert = data_row_map[1 + 2 * tile_idx];
     const uint ne1 = data_row_map[2 + 2 * tile_idx];
+#if defined(W8)
+    if (expert < p.stride_a || expert >= p.stride_a + p.batch_stride_a) {
+        return;
+    }
+#endif
     const uint lane = gl_SubgroupInvocationID;
     const uint row0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * S * RW;
     if (row0 >= p.M) {
@@ -84,7 +94,9 @@ void main() {
     uint a_base[RW];
     [[unroll]] for (uint i = 0; i < RW; i++) {
         const uint row = min(row0 + i * S + lane, p.M - 1);
-#if defined(DATA_A_Q3_K)
+#if defined(W8)
+        a_base[i] = ((expert - p.stride_a) * (p.M / 16) + min(row0 + i * S, p.M - 16) / 16) * (p.K / 32);
+#elif defined(DATA_A_Q3_K)
         a_base[i] = (expert * p.batch_stride_a + row * p.stride_a) / 256 * A_BLOCK_BYTES;
 #else
         a_base[i] = (expert * p.batch_stride_a + row * p.stride_a) / 256 * A_BLOCK_UINTS;
@@ -99,7 +111,45 @@ void main() {
     }
 
     const uint KB256 = p.K / 256;
-#if defined(DATA_A_Q3_K)
+#if defined(W8)
+    const uint sc_off = p.batch_stride_a * p.M * (p.K / 4); // uints
+    for (uint kb = 0; kb < p.K / 32; kb++) {
+        ivec4 w0[RW], w1[RW];
+        float f0[RW], f1[RW];
+        [[unroll]] for (uint i = 0; i < RW; i++) {
+            const uint g = a_base[i] + kb;
+            w0[i] = data_aw[g * 32 + lane];
+            w1[i] = data_aw[g * 32 + 16 + lane];
+            const uint su = data_au[sc_off + g * 16 + lane];
+            const float dd = unpackHalf2x16(su).x;
+            f0[i] = dd * float(2 * ((su >> 16) & 0xF) + 1);
+            f1[i] = dd * float(2 * (su >> 24) + 1);
+        }
+        const uint ib = b_ib + kb;
+        const ivec4 av0 = data_b[ib / 4].qs[(ib % 4) * 2];
+        const ivec4 av1 = data_b[ib / 4].qs[(ib % 4) * 2 + 1];
+        const float db = float(data_b[ib / 4].ds[ib % 4].x);
+
+#define TOK(J) if (J < ne1) { \
+            const float dbj = subgroupBroadcast(db, J); \
+            int t0[RW]; int t1[RW]; \
+            [[unroll]] for (uint i = 0; i < RW; i++) { t0[i] = 0; t1[i] = 0; } \
+            [[unroll]] for (uint v = 0; v < 4; v++) { \
+                const int b0 = subgroupBroadcast(av0[v], J); \
+                const int b1 = subgroupBroadcast(av1[v], J); \
+                [[unroll]] for (uint i = 0; i < RW; i++) { \
+                    t0[i] = dotPacked4x8AccSatEXT(w0[i][v], b0, t0[i]); \
+                    t1[i] = dotPacked4x8AccSatEXT(w1[i][v], b1, t1[i]); \
+                } \
+            } \
+            [[unroll]] for (uint i = 0; i < RW; i++) { \
+                accf[i][J] += dbj * (f0[i] * float(t0[i]) + f1[i] * float(t1[i])); \
+            } \
+        }
+        TOK(0) TOK(1) TOK(2) TOK(3) TOK(4) TOK(5) TOK(6) TOK(7)
+#undef TOK
+    }
+#elif defined(DATA_A_Q3_K)
     // value = ((qs >> 2s) & 3) - 4 * !hmask bit; with v = (qs bits) | (hmask bit << 2) in 0..7 the sum is
     // dot(v, a) - 4 * sum(a), and the per-16 sums of a are broadcast like for the Q2_K mins
     for (uint kq = 0; kq < KB256; kq++) {
