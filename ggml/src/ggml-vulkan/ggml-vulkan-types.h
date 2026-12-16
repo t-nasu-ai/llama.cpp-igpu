@@ -918,6 +918,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_mmq_reg_id_q3_k;
     // MoE IQ2_S / IQ3_S converted to int8 first, then the register matmul
     vk_pipeline pipeline_mmq_reg_id_w8;
+    // Xe-LPG prefill flash attention, head size 128
+    vk_pipeline pipeline_fa_lpg;
     vk_pipeline pipeline_cvt_iq2_s_w8;
     vk_pipeline pipeline_cvt_iq3_s_w8;
 
