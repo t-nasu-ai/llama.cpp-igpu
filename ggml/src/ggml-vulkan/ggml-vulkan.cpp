@@ -2099,6 +2099,20 @@ static bool ggml_vk_mmq_reg_enabled(const vk_device& device) {
     return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma;
 }
 
+// Prefill flash attention for head size 128 with f16 K / V (flash_attn_lpg.comp): K / V handed between lanes with
+// subgroupBroadcast, little shared memory. Xe-LPG: on, Qwen3-Coder-30B-A3B pp2048 -ub 2048 FLASH_ATTN_EXT 2.06 -> 0.90 s.
+// GGML_VK_LPG_FA=0/1 turns it off/on.
+static bool ggml_vk_fa_lpg_enabled(const vk_device& device) {
+    if (!device->subgroup_require_full_support || device->subgroup_min_size > 16 || device->subgroup_max_size < 16) {
+        return false;
+    }
+    static const char * env = getenv("GGML_VK_LPG_FA");
+    if (env) {
+        return atoi(env) != 0;
+    }
+    return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma;
+}
+
 // MoE Q2_K / Q3_K: register matmul (mul_mmq_reg_id.comp) instead of MMQ, the weights read in place.
 // Xe-LPG: on, Qwen3-Coder-30B-A3B q2_K MoE 1.7-2.1 -> 4.0-4.5 TOPS, q3_K 1.4-1.9 -> 1.6-2.0.
 // GGML_VK_MMQID_REG=0/1 turns it off/on.
@@ -4596,6 +4610,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 #endif
+
+    if (ggml_vk_fa_lpg_enabled(device)) {
+        ggml_vk_create_pipeline(device, device->pipeline_fa_lpg, "flash_attn_lpg", flash_attn_lpg_len, flash_attn_lpg_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
+    }
 
     for (uint32_t i = 0; i < p021_max_gqa_ratio; ++i) {
         if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
@@ -10904,6 +10922,19 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
     bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
+    // Xe-LPG prefill kernel for head size 128, f16 K/V (flash_attn_lpg.comp)
+    const uint32_t lpg_g = nek2 > 0 ? (uint32_t)(neq2 / nek2) : 0;
+    const bool use_lpg_fa = ctx->device->pipeline_fa_lpg && HSK == 128 && HSV == 128 && neq1 >= 16 && !kv_rows && !use_sparse &&
+                            !use_dequant_kv && bias_bins == 0 && q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+                            k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && mask && mask->type == GGML_TYPE_F16 &&
+                            !sinks && max_bias == 0.0f && logit_softcap == 0.0f && nek2 == nev2 && lpg_g > 0 &&
+                            neq2 % nek2 == 0 && 16 % lpg_g == 0 && (nbk1 / 2) % 8 == 0 && (nbv1 / 2) % 8 == 0 &&
+                            (nbk2 / 2) % 8 == 0 && (nbv2 / 2) % 8 == 0 && (nbk3 / 2) % 8 == 0 && (nbv3 / 2) % 8 == 0 &&
+                            ggml_vk_tensor_buffer_offset(ctx, k) % 16 == 0 && ggml_vk_tensor_buffer_offset(ctx, v) % 16 == 0 &&
+                            ggml_is_contiguous(dst);
+    if (use_lpg_fa) {
+        use_mask_opt = false;
+    }
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
                                                                    mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, use_kv_rows, k_type_eff, v_type_eff,
                                                                    bias_bins, gqa_tok);
@@ -11262,7 +11293,21 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                               mask_n_head_log2, m0, m1,
                                               gqa_ratio, split_kv, split_k };
 
-    if (xe_fa_opt) {
+    if (use_lpg_fa && !xe_fa_opt) {
+        vk_flash_attn_push_constants pcl = pc;
+        pcl.N = (uint32_t)neq1;
+        pcl.nb11 = (uint32_t)(nbk1 / 2);
+        pcl.nb21 = (uint32_t)(nbv1 / 2);
+        pcl.nb12 = (uint32_t)nbk2;
+        pcl.nb13 = (uint32_t)nbk3;
+        pcl.nb22 = (uint32_t)nbv2;
+        pcl.nb23 = (uint32_t)nbv3;
+        const uint32_t tok_per_wg = 16 / lpg_g;
+        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_lpg, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_lpg,
+                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf},
+                                    pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 });
+    } else if (xe_fa_opt) {
         uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));
         // nb*_eff are the strides of the scratch copy when K/V were converted or compacted (use_dequant_kv), else nb*
         const size_t k_ts = ggml_type_size(k_type_eff);
