@@ -3,12 +3,15 @@
 # Same script for Meteor Lake and Lunar Lake. Missing models are skipped.
 #   - every model: pp512 and tg128 at depth 0, llama-bench defaults
 #   - $LongModels: pp512 and tg128 at depth 16384 with -fa 1 -ctk q8_0 -ctv q8_0
+#   - $UbModels (none by default): pp2048 with -ub 2048, where the Meteor Lake MoE IQ int8 path runs (from 1536
+#     tokens); -ForkPoolMB n sets GGML_VK_EARLY_POOL_MB for the fork in these runs only; -OnlyUb skips the rest
 # Each round runs upstream, then the fork. The first run is a warm-up and is not counted.
 # Plug in the AC adapter and keep the power mode the same for the whole run.
 #
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File .\bench-compare.ps1
 #   powershell -ExecutionPolicy Bypass -File .\bench-compare.ps1 -Upstream D:\a\llama.cpp -Fork D:\a\igpu-latest
+#   powershell -ExecutionPolicy Bypass -File .\bench-compare.ps1 -OnlyUb -ForkPoolMB 4096   (all $Models, -ub runs only)
 # Send back summary.md and results.csv from the output folder (or the whole folder as a zip).
 
 param(
@@ -21,10 +24,18 @@ param(
     [string[]]$LongModels = @("Qwen3.6-35B-A3B-UD-IQ3_S.gguf"),
     [int]$Rounds     = 3,
     [int]$LongRounds = 2,
-    [int]$Depth      = 16384
+    [int]$Depth      = 16384,
+    [string[]]$UbModels = @(),
+    [int]$Ub         = 2048,
+    [int]$UbRounds   = 3,
+    [int]$ForkPoolMB = 0,
+    [switch]$OnlyUb
 )
 
 $ErrorActionPreference = "Continue"
+# -File passes "a,b" as one string
+$UbModels = @($UbModels | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+if ($OnlyUb -and -not $UbModels.Count) { $UbModels = $Models }
 $Stamp  = Get-Date -Format "yyyyMMdd-HHmmss"
 $OutDir = Join-Path (Get-Location) "bench-compare-$Stamp"
 New-Item -ItemType Directory -Path $OutDir | Out-Null
@@ -63,15 +74,18 @@ foreach ($k in $Bin.Keys) {
     $m = [regex]::Match($v, 'version: [^\r\n]*')
     Log "- $k : $($Bin[$k]) ($($m.Value))"
 }
-Log "- rounds: $Rounds at depth 0, $LongRounds at depth $Depth; each round runs upstream then the fork"
+Log "- rounds: $Rounds at depth 0, $LongRounds at depth $Depth, $UbRounds with -ub $Ub; each round runs upstream then the fork"
+if ($UbModels.Count) { Log "- -ub $Ub runs: fork early pool $(if ($ForkPoolMB -gt 0) { "$ForkPoolMB MB" } else { "off" }); only -ub runs: $OnlyUb" }
 Log ""
 "machine,model,test,build,round,tps" | Set-Content -Encoding UTF8 $Csv
 $machine = $gpu.Name -replace ',', ' '
 
-function Run([string]$build, [string]$model, [string[]]$extra, [string]$tag, [int]$round, [hashtable]$store) {
+function Run([string]$build, [string]$model, [string[]]$extra, [string]$tag, [int]$round, [hashtable]$store, [hashtable]$forkEnv = @{}) {
     Clear-VkEnv
+    if ($build -eq "fork") { foreach ($e in $forkEnv.Keys) { Set-Item "Env:$e" $forkEnv[$e] } }
     $args_ = @("-m", $model, "-ngl", "99", "-r", "1") + $extra
     $out = & $Bin[$build] @args_ 2>&1 | Out-String
+    Clear-VkEnv
     $out | Add-Content -Encoding UTF8 (Join-Path $OutDir ("raw-{0}-{1}-{2}.log" -f ((Split-Path $model -Leaf) -replace '\.gguf$', '' -replace '[^\w\-\.]', '_'), $tag, $build))
     foreach ($m in [regex]::Matches($out, '\|\s+((?:pp|tg)\d+(?: @ d\d+)?)\s+\|\s+([\d\.]+)')) {
         $test = $m.Groups[1].Value; $tps = [double]$m.Groups[2].Value
@@ -94,6 +108,7 @@ Write-Host "warm-up"
 $dummy = @{}
 foreach ($k in $Bin.Keys) { Run $k (Join-Path $ModelDir $found[0]) @("-p", "512", "-n", "64") "warmup" -1 $dummy }
 
+if (-not $OnlyUb) {
 Log "## Depth 0 (llama-bench defaults), t/s mean (min-max)"
 Log ""
 Log "| model | test | upstream | this fork | fork / upstream |"
@@ -127,6 +142,26 @@ if ($long.Count) {
             $ratio = if ((Mean $u) -and (Mean $f)) { "{0:N2}x" -f ((Mean $f) / (Mean $u)) } else { "-" }
             Log "| $n | $t | $(Fmt $u) | $(Fmt $f) | $ratio |"
         }
+    }
+    Log ""
+}
+}
+
+$ubm = @(); foreach ($n in $UbModels) { if ($found -contains $n) { $ubm += $n } elseif (Test-Path (Join-Path $ModelDir $n)) { $ubm += $n } }
+if ($ubm.Count) {
+    $fe = @{}; if ($ForkPoolMB -gt 0) { $fe["GGML_VK_EARLY_POOL_MB"] = "$ForkPoolMB" }
+    Log "## pp$Ub with -ub $Ub, depth 0, t/s mean (min-max)"
+    Log ""
+    Log "| model | test | upstream | this fork | fork / upstream |"
+    Log "|---|---|---|---|---|"
+    foreach ($n in $ubm) {
+        $p = Join-Path $ModelDir $n
+        $st = @{}
+        for ($r = 0; $r -lt $UbRounds; $r++) { foreach ($k in $Bin.Keys) { Run $k $p @("-p", "$Ub", "-n", "0", "-ub", "$Ub") "ub$Ub" $r $st $fe } }
+        $t = "pp$Ub"
+        $u = $st["$t|upstream"]; $f = $st["$t|fork"]
+        $ratio = if ((Mean $u) -and (Mean $f)) { "{0:N2}x" -f ((Mean $f) / (Mean $u)) } else { "-" }
+        Log "| $n | $t -ub $Ub | $(Fmt $u) | $(Fmt $f) | $ratio |"
     }
     Log ""
 }
