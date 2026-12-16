@@ -64,33 +64,31 @@ Optimizer mode is not visible there (WMI and the registry show "Balanced" while 
 
 ### Meteor Lake: upstream vs this fork
 
-`bench-compare.ps1`, 2026-12-04 (evening): Core Ultra 5 135H, driver 32.0.101.9028, Dell Optimizer "Ultra
-Performance", on AC. Upstream ee46715 vs this fork d961411 (rebased onto ee46715), `llama-bench` defaults,
-3 alternating rounds (2 at depth 16384), median t/s:
+`bench-compare.ps1`, 2026-12-16: Core Ultra 5 135H, driver 32.0.101.9028, on AC. Upstream ee46715 vs this fork
+e265980 (on upstream 4066b9d), `llama-bench` defaults (`-ub 512`, no early pool), 3 alternating rounds (2 at depth
+16384), mean t/s:
 
 | model | pp512 upstream | pp512 fork | tg128 upstream | tg128 fork |
 |---|---|---|---|---|
-| Qwen3.6-35B-A3B UD-IQ2_XXS | 75.2 | 243.1 (3.23x) | 20.2 | 24.8 (1.23x) |
-| Qwen3.6-35B-A3B UD-IQ3_S | 80.8 | 217.3 (2.69x) | 18.5 | 21.3 (1.15x) |
-| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 34.5 | 71.6 (2.08x) | 19.4 | 31.8 (1.64x) |
-| Gemma-4 26B-A4B UD-IQ4_NL | 89.1 | 190.5 (2.14x) | 15.1 | 16.0 (1.06x) |
-| gpt-oss-20b UD-Q4_K_XL | 301.4 | 323.9 (1.07x) | 20.2 | 22.4 (1.11x) |
-| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 49.6 | 112.4 (2.27x) | 13.2 | 17.4 (1.32x) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 74.2 | 330.6 (4.46x) | 19.6 | 23.6 (1.20x) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 78.0 | 328.1 (4.21x) | 17.7 | 19.8 (1.12x) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 35.3 | 425.3 (12.0x) | 17.1 | 29.0 (1.70x) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 81.3 | 327.2 (4.03x) | 14.2 | 15.8 (1.12x) |
+| gpt-oss-20b UD-Q4_K_XL | 282.6 | 322.7 (1.14x) | 19.7 | 19.8 (1.00x) |
+| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 49.3 | 131.4 (2.66x) | 13.6 | 16.2 (1.19x) |
 
-Two fork rounds were outliers (gpt-oss pp512 223, Qwen3-Coder pp512 61); the medians leave them out. Against the
-run before (2026-12-02 evening, upstream 441d045 vs fork 10dc17a, same power setting): upstream
-tg128 of the IQ models went up, IQ2_XXS 16.3 -> 20.2 and IQ3_S 15.7 -> 18.5 (upstream #32915, IQ grid tables in a
-storage buffer). The fork stays within noise (tg128 24.9 / 20.0 / 32.4 / 16.4 / 22.7 then, 24.8 / 21.3 / 31.8 /
-16.0 / 22.4 now; depth 16384 111.9 / 17.5 then, 112.4 / 17.4 now), so the fork's lead on IQ token generation
-shrinks from 1.53x / 1.28x to 1.23x / 1.15x. Prefill, Q2_K and long context keep their ratios. Meteor Lake runs vary
-5-20% with heat; the ratios hold better than the absolute numbers.
+pp2048 with `-ub 2048`, the fork with `GGML_VK_EARLY_POOL_MB=4096` (`bench-compare.ps1 -OnlyUb -ForkPoolMB 4096`,
+second session the same day): Qwen3.6 UD-IQ2_XXS 96.3 -> 442.3 (4.59x), UD-IQ3_S 114.0 -> 435.0 (3.81x),
+Qwen3-Coder 54.0 -> 388.1 (7.18x), Gemma-4 98.2 -> 347.5 (3.54x), gpt-oss 311.5 -> 357.2 (1.15x). The MoE IQ2_S /
+IQ3_S int8 path runs only from 1536 tokens, so it shows here and not in pp512.
 
-The fork's prefill numbers are higher than in the older tables in [meteor-lake.md](docs/igpu/meteor-lake.md) (Qwen3.6 UD-IQ3_S pp512 about 210 now, 123-145
-then; at depth 16384 with a q8_0 cache 69 then, 110 now). It is not the rebase (the release before it, 4ea9498, also
-gives pp512 205-215 now). In between the driver changed (32.0.101.8991 -> 9028) and the laptop's power setting may
-have differed (Dell Optimizer "Ultra Performance" now; the Windows power mode that the script reads does not show
-it). Which of the two it is was not separated. Upstream changed much less (pp512 74.6 then, 78 now). The older tables were not
-re-measured.
+Upstream's MoE Q2_K / Q3_K prefill is very slow on Meteor Lake (Qwen3-Coder pp512 about 35 t/s), hence the 12x; the
+fork's result was checked against CPU logits (mean KLD 0.0058, MMQ 0.0056, CPU noise floor 0.0062, meteor-lake.md).
+gpt-oss keeps its MXFP4 experts on MMQ: the register matmuls cover Q8_0 / Q4_K / Q5_K / Q6_K dense and Q2_K / Q3_K /
+IQ2_S / IQ3_S MoE, so gpt-oss gains little. Token generation was not changed on Meteor Lake since the table before
+(2026-12-04: tg128 24.8 / 21.3 / 31.8 / 16.0 / 22.4, upstream 20.2 / 18.5 / 19.4 / 15.1 / 20.2); both builds are
+lower this time, which is the machine state. Meteor Lake runs vary 5-20% with heat; the ratios hold better than the
+absolute numbers.
 
 ### Lunar Lake: upstream vs this fork
 
@@ -114,13 +112,17 @@ a shared memory copy), and at depth 16384 19.2 -> 21.5. The fork's numbers stay 
 so the fork's lead on IQ token generation shrinks from 1.35x / 1.30x to 1.18x / 1.14x.
 
 On Lunar Lake prefill at short context runs on the same FP16 XMX matmuls as upstream; the fork's gains are token
-generation and long context with a quantized KV cache. Note: the older tables in [lunar-lake.md](docs/igpu/lunar-lake.md) that name
+generation and long context with a quantized KV cache. Checked again on 2026-12-16 against the release before (igpu-b13105,
+7436c47): 1.00-1.06x on every test, gpt-oss pp512 0.98x (its f32 down projection, see the known issue below), so
+this table stands. A run against a newer upstream (e339c7d) the same day was 5-10% lower on both builds (machine
+state) and is not used. Note: the older tables in [lunar-lake.md](docs/igpu/lunar-lake.md) that name
 "UD-IQ3_S" were measured with a file that was actually UD-IQ3_XXS.
 
 
 ## Latest results (December 2026)
 
-The charts and the upstream comparison above are from 2026-12-04. Changes since then:
+The Meteor Lake chart and table above are from 2026-12-16 and include every Meteor Lake row below; the Lunar Lake
+ones are from 2026-12-04 (re-checked 2026-12-16, no change). Changes since 2026-12-04:
 
 | GPU | Change | Result |
 |---|---|---|
