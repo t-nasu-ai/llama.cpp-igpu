@@ -1,0 +1,249 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+
+// Xe-LPG prefill flash attention, head size 128, f16 K/V, mask, no sinks / softcap / ALiBi.
+// K and V are read from global memory by the lanes (lane l: key l % 8, dims chunk l / 8) and handed to the other
+// lanes with subgroupBroadcast; shared memory holds only Q (f16), P and the row max / sum, so several workgroups fit
+// on an Xe-core. A workgroup takes 16 queries (G heads of one KV head x 16 / G tokens), 8 subgroups.
+// Per block of 64 keys: subgroup s computes S for keys 8s..8s+7 (lane = query), the row maxima and sums of the 8
+// subgroups are combined through shared memory, P goes to shared memory, then subgroup s accumulates output dims
+// 16s..16s+15 over the 64 keys.
+
+#define SPG 8
+#define NT (16 * SPG)
+
+layout(local_size_x = NT, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer Q {float data_q[];};
+layout (binding = 1) readonly buffer K {uvec4 data_k4[];};
+layout (binding = 2) readonly buffer V {uvec4 data_v4[];};
+layout (binding = 3) readonly buffer M {float16_t data_m[];};
+layout (binding = 5) writeonly buffer O {float data_o[];};
+
+layout (push_constant) uniform parameter {
+    uint N;
+    uint KV;
+    uint ne1;
+    uint ne2;
+    uint ne3;
+    uint neq2;
+    uint n_kv_cache;
+    uint nek2;
+    uint nek3;
+    uint nev2;
+    uint nev3;
+    uint nem1;
+    uint nem2;
+    uint nem3;
+    uint nb01;
+    uint nb02;
+    uint nb03;
+    uint nb11;
+    uint nb12;
+    uint nb13;
+    uint nb21;
+    uint nb22;
+    uint nb23;
+    float scale;
+    float max_bias;
+    float logit_softcap;
+    uint mask_n_head_log2;
+    float m0;
+    float m1;
+    uint gqa_ratio;
+    uint split_kv;
+    uint k_num;
+} p;
+
+const uint HS = 128;
+const uint BC = 64;            // keys per block
+const uint HS8 = HS / 8;       // uvec4 (8 f16) per row
+const float NEG_BIG = -3.0e38;
+
+shared uvec4 qsh[HS8][16];  // [8 dims][query], f16, scaled
+shared float psh[BC][16];   // [key][query]
+shared float msh[SPG][16];
+shared float lsh[SPG][16];
+shared uint kmin_sh, kmax_sh;
+
+void unpack8(const uvec4 u, out float f[8]) {
+    vec2 t;
+    t = unpackHalf2x16(u.x); f[0] = t.x; f[1] = t.y;
+    t = unpackHalf2x16(u.y); f[2] = t.x; f[3] = t.y;
+    t = unpackHalf2x16(u.z); f[4] = t.x; f[5] = t.y;
+    t = unpackHalf2x16(u.w); f[6] = t.x; f[7] = t.y;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sg = tid / 16;
+    const uint s = sg;
+    const uint lane = tid % 16;
+
+    const uint G = p.neq2 / p.nek2;
+    const uint TQ = 16 / G;
+    const uint kh = gl_WorkGroupID.y;
+    const uint b = gl_WorkGroupID.z;
+    const uint tok0 = gl_WorkGroupID.x * TQ;
+
+    const uint head = kh * G + lane % G;
+    const uint tok = tok0 + lane / G;
+    const bool row_ok = tok < p.N;
+
+    const uint ik3 = b / (p.ne3 / p.nek3);
+    const uint iv3 = b / (p.ne3 / p.nev3);
+    const uint vh = (kh * G) / (p.neq2 / p.nev2);
+    const uint k_off = (kh * p.nb12 + ik3 * p.nb13) / 2;
+    const uint v_off = (vh * p.nb22 + iv3 * p.nb23) / 2;
+    const uint m_base = ((b % p.nem3) * p.nem2 + (head % p.nem2)) * p.nem1 * p.KV;
+
+    // Q of this group, scaled, as f16 [8 dims][query]
+    for (uint i = tid; i < 16 * HS8; i += NT) {
+        const uint qi = i % 16;
+        const uint dc = i / 16;
+        const uint qt = tok0 + qi / G;
+        const uint qh = kh * G + qi % G;
+        uvec4 u = uvec4(0);
+        if (qt < p.N) {
+            const uint qb = qt * p.nb01 + (qh * p.nb02 + b * p.nb03) / 4 + dc * 8;
+            u.x = packHalf2x16(vec2(data_q[qb + 0], data_q[qb + 1]) * p.scale);
+            u.y = packHalf2x16(vec2(data_q[qb + 2], data_q[qb + 3]) * p.scale);
+            u.z = packHalf2x16(vec2(data_q[qb + 4], data_q[qb + 5]) * p.scale);
+            u.w = packHalf2x16(vec2(data_q[qb + 6], data_q[qb + 7]) * p.scale);
+        }
+        qsh[dc][qi] = u;
+    }
+
+    if (tid == 0) {
+        kmin_sh = 0xFFFFFFFFu;
+        kmax_sh = 0;
+    }
+    barrier();
+    {
+        uint kmin = 0xFFFFFFFFu, kmax = 0;
+        const uint nt = TQ;
+        for (uint i = tid; i < nt * p.KV; i += NT) {
+            const uint t = tok0 + i / p.KV;
+            const uint k = i % p.KV;
+            if (t < p.N) {
+                const float m = float(data_m[((b % p.nem3) * p.nem2) * p.nem1 * p.KV + t * p.KV + k]);
+                if (!(isinf(m) && m < 0.0)) {
+                    kmin = min(kmin, k);
+                    kmax = max(kmax, k + 1);
+                }
+            }
+        }
+        if (p.nem2 > 1) {
+            kmin = 0;
+            kmax = p.KV;
+        }
+        atomicMin(kmin_sh, kmin);
+        atomicMax(kmax_sh, kmax);
+    }
+    barrier();
+    const uint jb0 = kmin_sh == 0xFFFFFFFFu ? 0 : kmin_sh / BC;
+    const uint jb1 = (kmax_sh + BC - 1) / BC;
+
+    float mrow = NEG_BIG;
+    float lrow = 0.0;
+    float o[16];
+    [[unroll]] for (uint d = 0; d < 16; d++) {
+        o[d] = 0.0;
+    }
+
+    const uint lk = lane % 8;   // key of this lane in a group of 8
+    const uint lh = lane / 8;   // which of two 8-dim chunks
+
+    for (uint jb = jb0; jb < jb1; jb++) {
+        const uint j0 = jb * BC;
+
+        // S for keys 8s..8s+7, lane = query
+        float sv[8];
+        [[unroll]] for (uint jj = 0; jj < 8; jj++) {
+            sv[jj] = 0.0;
+        }
+        const uint kj = j0 + 8 * s + lk;
+        const uint kbase = (k_off + min(kj, p.KV - 1) * p.nb11) / 8;
+        for (uint dcc = 0; dcc < HS8 / 2; dcc++) {
+            float kf[8];
+            unpack8(data_k4[kbase + 2 * dcc + lh], kf);
+            [[unroll]] for (uint h = 0; h < 2; h++) {
+                float qv[8];
+                unpack8(qsh[2 * dcc + h][lane], qv);
+                [[unroll]] for (uint jj = 0; jj < 8; jj++) {
+                    float a = sv[jj];
+                    [[unroll]] for (uint e = 0; e < 8; e++) {
+                        a = fma(qv[e], subgroupBroadcast(kf[e], jj + 8 * h), a);
+                    }
+                    sv[jj] = a;
+                }
+            }
+        }
+
+        // mask, local max
+        float lmax = NEG_BIG;
+        [[unroll]] for (uint jj = 0; jj < 8; jj++) {
+            const uint j = j0 + 8 * s + jj;
+            float m = NEG_BIG;
+            if (row_ok && j < p.KV) {
+                const float mv = float(data_m[m_base + tok * p.KV + j]);
+                m = (isinf(mv) && mv < 0.0) ? NEG_BIG : mv;
+            }
+            sv[jj] = m <= NEG_BIG ? NEG_BIG : sv[jj] + m;
+            lmax = max(lmax, sv[jj]);
+        }
+        msh[s][lane] = lmax;
+        barrier();
+        float mnew = mrow;
+        [[unroll]] for (uint t = 0; t < SPG; t++) {
+            mnew = max(mnew, msh[t][lane]);
+        }
+        float lsum = 0.0;
+        [[unroll]] for (uint jj = 0; jj < 8; jj++) {
+            const float pv = sv[jj] <= NEG_BIG ? 0.0 : exp(sv[jj] - mnew);
+            psh[8 * s + jj][lane] = pv;
+            lsum += pv;
+        }
+        lsh[s][lane] = lsum;
+        barrier();
+        const float alpha = mrow <= NEG_BIG ? 0.0 : exp(mrow - mnew);
+        float bsum = 0.0;
+        [[unroll]] for (uint t = 0; t < SPG; t++) {
+            bsum += lsh[t][lane];
+        }
+        lrow = lrow * alpha + bsum;
+        mrow = mnew;
+
+        // P.V for dims 16s..16s+15: lane loads key kk*8 + lk, dims chunk 2s + lh
+        [[unroll]] for (uint d = 0; d < 16; d++) {
+            o[d] *= alpha;
+        }
+        for (uint kk = 0; kk < BC / 8; kk++) {
+            const uint vj = min(j0 + 8 * kk + lk, p.KV - 1);
+            float vf[8];
+            unpack8(data_v4[(v_off + vj * p.nb21) / 8 + 2 * s + lh], vf);
+            [[unroll]] for (uint jj = 0; jj < 8; jj++) {
+                const float pj = psh[8 * kk + jj][lane];
+                [[unroll]] for (uint h = 0; h < 2; h++) {
+                    [[unroll]] for (uint e = 0; e < 8; e++) {
+                        o[8 * h + e] = fma(pj, subgroupBroadcast(vf[e], jj + 8 * h), o[8 * h + e]);
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    if (row_ok) {
+        const float inv = lrow > 0.0 ? 1.0 / lrow : 0.0;
+        const uint ob = ((b * p.ne2 + tok) * p.ne1 + head) * HS + 16 * s;
+        [[unroll]] for (uint d = 0; d < 16; d++) {
+            data_o[ob + d] = o[d] * inv;
+        }
+    }
+}
