@@ -535,6 +535,43 @@ patch, 3 alternating rounds for `test-backend-ops perf`, 2 for llama-bench):
 
 More KV splits, 64 columns per block, 512 threads, row split 1 or 8 and d split 4 or 16 were slower or no better.
 
+## Prefill flash attention for head size 128 (`flash_attn_lpg.comp`)
+
+Qwen3-Coder-30B-A3B (48 full attention layers, 32 Q heads, 4 KV heads, head size 128) was slower at pp2048 than at
+pp512 (`mtl-coder-attn.ps1`): FLASH_ATTN_EXT took 40% of pp2048 -ub 2048 at 1.44 TFLOPS as counted (about 0.72 real
+with the causal half skipped), while MUL_MAT_ID per token got faster with the larger batch. The q8_0 cache was 30%
+slower still; `-fa 0` was faster at -ub 512 (341 vs 319 t/s) and slower at -ub 2048 (331 vs 368).
+
+First prototype (`mtl-fa-lpg.ps1`): K / V of 64 keys staged in shared memory, S with lane = query, row max and P
+through shared memory, P.V with the output dims split over the subgroups. Every variant was slower than the current
+kernel and got twice as fast with every doubling of threads per workgroup (pp2048 -ub 2048: 31.2 s at 64 threads,
+14.6 s at 128, 7.3 s at 256, 3.2 s at 512, current 2.07 s); f16 products did not help (w64h 4.6 s). With 32-57 KB of
+shared memory per workgroup only one workgroup fits on an Xe-core, so the threads per workgroup were the occupancy.
+An Xe-LPG head size 256 kernel on Linux (upstream issue 34152) found the same: 512 threads per workgroup gave the most,
+f16 math nothing.
+
+The kept kernel (`mtl-fa-lpg2.ps1`, `mtl-fa-lpg3.ps1`) keeps K / V out of shared memory: lane l reads 16 bytes of key
+l % 8 (dims chunk l / 8), one load for 8 keys x 16 dims, and `subgroupBroadcast` with a constant lane hands the values
+to the lanes (lane = query, 16 queries per workgroup: G heads of one KV head x 16 / G tokens). 8 subgroups: S for 8
+keys each, the 8 row maxima and sums combined through shared memory, P (64 keys x 16 queries) in shared memory, P.V
+with 16 output dims per subgroup. Shared memory about 9 KB, 128 threads; the key range comes from a scan of the mask.
+Scratch 512 bytes; a form with q kept packed spilled 896 bytes and was 8% slower, one with 4 dims per lane spilled
+160 bytes and was 19% slower, so the spill is not what limits it. 256 threads per workgroup was the same speed.
+
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL, `-fa 1`, f16 cache | before | `flash_attn_lpg` |
+|---|---|---|
+| FLASH_ATTN_EXT, pp512 -ub 512 (perf logger) | 145 ms (1.43 TFLOPS) | 70 ms (2.96) |
+| FLASH_ATTN_EXT, pp2048 -ub 2048 | 2,059 ms (1.60) | 898 ms (3.67) |
+| t/s pp512 -ub 512 | 448.2 | 496.8 |
+| t/s pp2048 -ub 512 | 329.5 | 437.8 |
+| t/s pp2048 -ub 2048 | 357.6 | 468.7 |
+| t/s pp512 at depth 16384 | 24.1 | 90.7 |
+
+KLD against CPU logits (README-igpu.md and docs/igpu, 20 x 512): CPU -ub 256 0.00637 (95.75% same top), Vulkan
+before 0.00683 / 0.00654 (-ub 512 / 2048), with the kernel 0.00655 / 0.00641. lavapipe: FLASH_ATTN_EXT head size
+128, f16 K/V, with mask 139/139 (59 on the new kernel); a wrong broadcast lane in q.k or P.V fails all 59.
+Not covered yet: head size 256 / 512 (Qwen3.6, Gemma-4), the q8_0 cache.
+
 ## Flash attention per head size on Meteor Lake
 
 At depth 16384 the flash attention of Gemma-4 (head size 512 in its 5 global layers) and gpt-oss (head size 64) was
