@@ -16,6 +16,7 @@
 // W8: IQ2_S / IQ3_S converted first by cvt_iq_w8 (int8 [rows / 16][K / 32][2][16] uvec4, then per 32 values a uint
 // with dd as f16 and two 4-bit scales, dd * (2s + 1) per 16 values); M is a multiple of 16. Only the experts
 // stride_a .. stride_a + batch_stride_a - 1 are converted, tiles of other experts return.
+// W8F: MXFP4 converted by cvt_mxfp4_w8, the same layout with the f32 scale per 32 values as uint bits.
 
 #define S 16
 #define TOKS 8 // rows (token, slot) per tile; lanes 8-15 hold copies and are not broadcast
@@ -121,9 +122,14 @@ void main() {
             w0[i] = data_aw[g * 32 + lane];
             w1[i] = data_aw[g * 32 + 16 + lane];
             const uint su = data_au[sc_off + g * 16 + lane];
+#if defined(W8F)
+            f0[i] = uintBitsToFloat(su);
+            f1[i] = f0[i];
+#else
             const float dd = unpackHalf2x16(su).x;
             f0[i] = dd * float(2 * ((su >> 16) & 0xF) + 1);
             f1[i] = dd * float(2 * (su >> 24) + 1);
+#endif
         }
         const uint ib = b_ib + kb;
         const ivec4 av0 = data_b[ib / 4].qs[(ib % 4) * 2];

@@ -930,12 +930,14 @@ struct vk_device_struct {
     vk_pipeline pipeline_mmq_reg_id_q3_k;
     // MoE IQ2_S / IQ3_S converted to int8 first, then the register matmul
     vk_pipeline pipeline_mmq_reg_id_w8;
+    vk_pipeline pipeline_mmq_reg_id_w8f;
     // Xe-LPG prefill flash attention, head size 128
     vk_pipeline pipeline_fa_lpg;
     vk_pipeline pipeline_fa_lpg256;
     vk_pipeline pipeline_fa_lpg512;
     vk_pipeline pipeline_cvt_iq2_s_w8;
     vk_pipeline pipeline_cvt_iq3_s_w8;
+    vk_pipeline pipeline_cvt_mxfp4_w8;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
