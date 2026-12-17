@@ -586,7 +586,26 @@ not covered) stay at 726 ms. t/s, `-fa 1` f16 cache, early pool, 2 rounds (the t
 KLD against CPU logits, Qwen3.6, 20 x 512: CPU -ub 256 0.01251, before 0.01390 / 0.01336 (-ub 512 / 2048), with the
 kernel 0.01413 / 0.01393, within one standard error (0.0004-0.0007). lavapipe: head size 256 76/76 (33 on the new
 kernel), a wrong broadcast lane in P.V fails 33; head size 128 still 139/139.
-Not covered yet: head size 512 (Gemma-4 global layers), the q8_0 cache.
+
+q8_0 cache (`mtl-fa-lpg-q8.ps1`): when K and V are both q8_0 and the call has 64 tokens or more, the cache of the
+layer is converted into an f16 copy (head-major, upstream's `use_dequant_kv`, in the reused `prealloc_x`: one layer,
+about 32 MB at depth 16384 for Qwen3-Coder or Qwen3.6) and the new kernel reads that. Upstream had this off on Xe1
+because the generic shader regressed with it; it is now on when the new kernel takes the call. 16-63 tokens stay on
+the generic shader. FLASH_ATTN_EXT including the copy, pp2048 -ub 2048: Qwen3-Coder f16 917 ms, q8_0 before 2,907,
+now 909; Qwen3.6 158 / 510 / 147. t/s (3 rounds, `-fa 1`, early pool):
+
+| t/s, f16 / q8_0 before / q8_0 now | pp512 | pp2048 -ub 2048 | pp512 at depth 16384 |
+|---|---|---|---|
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 462.1 / 404.2 / 450.0 | 485.3 / 327.3 / 477.2 | 89.9 / 28.4 / 93.1 |
+| Qwen3.6-35B-A3B UD-IQ3_S | 342.3 / 314.3 / 346.3 | 471.5 / 436.7 / 451.5 | 226.0 / 136.1 / 224.6 |
+| Gemma-4 26B-A4B UD-IQ4_NL | 345.7 / 287.8 / 325.2 | 398.3 / 334.8 / 373.6 | 99.3 / 71.8 / 73.4 |
+
+Gemma-4 stays behind f16 with q8_0: its global layers (head size 512) still run the generic shader, which is slower
+on a q8_0 cache. KLD against CPU logits with an f16 cache (20 x 512): Qwen3-Coder q8_0 before 0.00604, now 0.00596
+(CPU with a q8_0 cache 0.00723); Qwen3.6 0.01214 / 0.01186 at -ub 512, 0.01185 / 0.01179 at -ub 2048 (CPU q8_0
+0.01133). lavapipe: q8_0 head size 128 / 256 36/36 with local cases in the cache layout (the stock cases are not
+dense, so they do not take the copy); a wrong broadcast lane fails the 2 cases that take it.
+Not covered yet: head size 512 (Gemma-4 global layers).
 
 ## Flash attention per head size on Meteor Lake
 
