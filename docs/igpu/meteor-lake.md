@@ -219,11 +219,35 @@ any number of tokens. The first version (two f32 scales, 16-bit reads, grid from
 | Qwen3.6-35B-A3B UD-IQ2_XXS (iq2_s down only) | 346.7 -> 328.4 (-5.3%) | 409.1 -> 398.2 (-2.7%) | 424.0 -> 423.2 (0%) |
 
 In steps of 256 MB was as fast as all experts at once (1024 MB: Qwen3.6 pp2048 +5.2%, Gemma-4 +6.2%), so the default
-cap stays 256 MB. Break-even is near 1024 tokens, so `GGML_VK_MMQID_W8_MIN_TOKENS` defaults to 1536: with the default
+cap stays 256 MB. Break-even is near 1024 tokens, so `GGML_VK_MMQID_W8_MIN_TOKENS` defaulted to 1536 (now 48 rows, see MXFP4 below): with the default
 `-ub 512` nothing changes, the gain needs `-ub 2048` (see README-igpu.md, MoE models). Perplexity Qwen3.6 UD-IQ3_S
 4 x 512: 6.8816 MMQ, 6.8455 w8. lavapipe: MUL_MAT_ID iq2_s 8/8, iq3_s 27/27 with 1, 2, 4 experts per step and all at
 once (test build with the cap in KB); a wrong shift of a 2-byte aligned block, one scale for both halves, and no
 expert offset in steps fail.
+
+MoE MXFP4 (gpt-oss) on the same path (`mtl-mxfp4-w8.ps1`, gpt-oss-20b UD-Q4_K_XL: 32 experts, 4 used, m=2880
+k=2880). E2M1 doubled is 0, 1, 2, 3, 4, 6, 8, 12 with a sign, so `cvt_mxfp4_w8.comp` writes it as int8 (exact) and
+e8m0 / 2 as an f32 scale per 32 values (f16 does not cover the e8m0 range); `mul_mmq_reg_id_w8f` is the W8 kernel
+with that scale (417 instructions, no spill; converter 855 instructions, 2240 bytes shared, no spill). The 17-byte
+blocks are 1-byte aligned: each row's 8 blocks per step are read as aligned words into shared memory and shifted.
+t/s, 5 alternating rounds, int8 forced (`-ub` = p, `-fa 1`, early pool):
+
+| gpt-oss-20b UD-Q4_K_XL | rows per expert | MMQ | int8 |
+|---|---|---|---|
+| pp128 | 16 | 202.1 | 147.9 (-27%) |
+| pp256 | 32 | 271.2 | 240.9 (-11%) |
+| pp512 | 64 | 311.4 | 328.8 (+5.6%) |
+| pp1024 | 128 | 376.4 | 430.6 (+14%) |
+| pp2048 | 256 | 365.5 | 442.3 (+21%) |
+
+The conversion costs per weight and the matmul saves per row of an expert, so the threshold is now the mean rows per
+expert, tokens * used / experts (`GGML_VK_MMQID_W8_MIN_ROWS`, default 48), not tokens: gpt-oss breaks even between 32
+and 64 rows, IQ2_S / IQ3_S near 32-64 (Qwen3.6 1024 tokens = 32 rows, Gemma-4 1024 tokens = 64). Qwen3.6 keeps 1536
+tokens; Gemma-4 26B-A4B UD-IQ4_NL now converts from 768 tokens: pp1024 `-ub 1024` 398.2 -> 430.0 (+8.0%). The perf
+logger's MUL_MAT_ID times did not match wall time here (pp512: int8 slower per op, faster in t/s). lavapipe:
+MUL_MAT_ID mxfp4 / iq2_s / iq3_s 134/134 (local gpt-oss shapes k=2880 with 8 experts), 1, 2 and all experts per step;
+a wrong table entry fails 51 cases, no byte shift fails the k=2880 cases; the table compared offline with
+kvalues_mxfp4 for all 65536 4-code words and the scale for every exponent: 0 errors.
 
 MoE IQ4_NL on the same path, tried and not kept (`mtl-moe-iq4nl-w8.ps1`, Gemma-4 26B-A4B UD-IQ4_NL, iq4_nl down m=2816
 k=704, both sides with iq3_s on w8). The table values fit int8 and d is the scale, so only a converter was added
