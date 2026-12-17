@@ -137,7 +137,39 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const i
 }
 #endif
 
-#if defined(DATA_A_MXFP4)
+#if defined(DATA_A_MXFP4) && defined(MXFP4_WORD)
+// One 17-byte block per call, read as 5 aligned words and shifted. The codes are decoded without a table:
+// magnitude m + (m & 3) for m >= 4, + 2 more for m = 7 gives 0 1 2 3 4 6 8 12; the sign as (v ^ 0xFF) + 1 is split
+// into two dot products, so no carry crosses the bytes.
+layout (binding = 0) readonly buffer AW {uint data_a_w[];};
+
+FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
+    const uint byte = ib_a * 17;
+    const uint w = byte / 4;
+    const uint sh = 8 * (byte % 4);
+    uint a[5];
+    [[unroll]] for (uint k = 0; k < 5; ++k) {
+        a[k] = data_a_w[w + k];
+    }
+    const uint e = (a[0] >> sh) & 0xFF;
+    const uint s8 = sh + 8; // qs start, 8..32 bits into a[0]
+
+    int32_t q_sum = 0;
+    [[unroll]] for (uint j = 0; j < 4; ++j) {
+        const uint qw = s8 == 32 ? a[j + 1] : (a[j] >> s8) | (a[j + 1] << (32 - s8));
+        [[unroll]] for (uint h = 0; h < 2; ++h) {
+            const uint c = (qw >> (4 * h)) & 0x0F0F0F0F;
+            const uint b2 = (c >> 2) & 0x01010101;
+            const uint v = (c & 0x07070707) + (c & 0x03030303 & (b2 * 0xFF)) + 2 * (c & (c >> 1) & b2);
+            const uint s = (c >> 3) & 0x01010101;
+            q_sum += dotPacked4x8EXT(int32_t(v ^ (s * 0xFF)), cache_b_qs[j + 4 * h]);
+            q_sum += dotPacked4x8EXT(int32_t(s), cache_b_qs[j + 4 * h]);
+        }
+    }
+
+    return FLOAT_TYPE(float(cache_b_ds.x) * e8m0_to_fp32(uint8_t(e)) * 0.5 * float(q_sum));
+}
+#elif defined(DATA_A_MXFP4)
 // 1-byte loads for mxfp4 blocks (17 bytes)
 i32vec2 repack(uint ib, uint iqs) {
     const uint32_t qs = pack32(u8vec4(data_a[ib].qs[iqs * 4    ],
@@ -177,7 +209,7 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
     // 16 quants per call => divide sums by 32/16 = 2
     return mul_q8_1(q_sum, t.dm, cache_b_ds, 2);
 }
-#elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
+#elif defined(DATA_A_QUANT_LEGACY) || (defined(DATA_A_MXFP4) && !defined(MXFP4_WORD))
 #if defined(DATA_A_Q4_1) || defined(DATA_A_Q5_1)
 #define A_TILE_DM_TYPE FLOAT_TYPEV2
 #else

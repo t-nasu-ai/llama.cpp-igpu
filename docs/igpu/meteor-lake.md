@@ -542,6 +542,29 @@ Gemma-4 IQ3_S gate_up (k=2816) and IQ4_NL down (k=704) were tried with the defau
 splits and subgroup 8/16/32; none beat fp16 in tg128 (Gemma-4 fp16 15.09, MMVQ 14.70-14.95), so they stay on fp16. Per-op times from the perf logger did not predict tg here (it runs one
 op at a time): some shapes were faster per call and 20% slower in tg.
 
+MXFP4 MoE mat-vec with word loads (`mtl-mxfp4-mmvq.ps1`, gpt-oss-20b UD-Q4_K_XL, m=2880 k=2880, 4 of 32 experts).
+The shader before read 8 values per lane: 4 single-byte loads from the 17-byte block, the scale byte, and a
+shared-memory table per value; it ran at 48 GB/s. Now a lane takes a whole 32-value block, reads it as 5 aligned
+words and shifts them (like the prefill conversion). Three decodes of the codes were measured: the shared table per
+value (w1), integer arithmetic (w2: magnitude m + (m & 3) for m >= 4, + 2 more for 7; the sign as two dot products,
+v ^ 0xFF and +1, so no carry crosses bytes), and a shared table of 2 values per byte (w3). tg graph per call (perf
+logger, GB/s of weights) and tg128, 5 alternating rounds, early pool:
+
+| shader | rows | us per call | GB/s | tg128 t/s |
+|---|---|---|---|---|
+| byte loads (before) | 4 | 368-372 | 47-48 | 21.80 |
+| w1 word loads, table per value | 4 | 319-323 | 55 | 23.97 (+10%) |
+| w2 word loads, arithmetic | 4 | 300-305 | 58-59 | 26.41 (+21%) |
+| w3 word loads, table per byte | 4 | 329-355 | 50-53 | 23.17 (+6%) |
+| w2 | 8 | 274-280 | 63-64 | 25.50 |
+| w3 | 8 | 329-334 | 53-54 | 23.18 |
+| w2 | 2 | 300-302 | 58-59 | 25.44 |
+
+w2 with 4 rows is kept: best tg in every round (25.9-26.8). 8 rows was faster per call in the perf logger but not in
+tg (it runs one op at a time). The loads were half of the gain, the table the other half; the shared table of pairs
+was slower than the table per value. lavapipe: MUL_MAT_ID mxfp4 99/99 (forced on); a wrong shift and a wrong decode
+constant fail 48 cases; the decode compared offline with kvalues_mxfp4 for every code and int8 activation: 0 errors.
+
 ## Token generation with flash attention on Meteor Lake
 
 At long context the decode attention read the KV cache at about 11 GB/s (Qwen3.6, depth 16384: 16.6 of 66 ms per

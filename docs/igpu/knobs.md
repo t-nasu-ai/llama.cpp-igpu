@@ -15,6 +15,8 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
   Needs subgroup shuffle; lanes x values per lane must be a multiple of 32, other values are ignored.
 - `GGML_VK_MMVQ_SG`: subgroup size for the MMVQ pipelines (Intel), e.g. `16`
 - `GGML_VK_MMVQ_DEBUG=1`: log once per shape whether a mat-vec took the MMVQ path and why
+- `GGML_VK_MXFP4_MMVQ_WORD=0`: MXFP4 MoE mat-vec with single-byte loads and the shared table, the shader before (default:
+  word loads and table-free decode on Xe-LPG iGPUs with the Windows driver)
 - `GGML_VK_XE1_MMVQ_LEGACY=1`: upstream MMVQ selection on Xe-LPG iGPUs with the Windows driver (fp16 for every type,
   also no large workgroup for MXFP4 MoE and dense Q8_0 / Q6_K)
 
