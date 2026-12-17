@@ -4481,11 +4481,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // 1 row per lane, 8 rows (token, slot) per tile, 4 subgroups per workgroup
         ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_id_q2_k, "mul_mmq_reg_id_q2_k", mul_mmq_reg_id_q2_k_len, mul_mmq_reg_id_q2_k_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), {64, 8, 1}, {64, 1}, 1, false, true, 16);
         ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_id_q3_k, "mul_mmq_reg_id_q3_k", mul_mmq_reg_id_q3_k_len, mul_mmq_reg_id_q3_k_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), {64, 8, 1}, {64, 1}, 1, false, true, 16);
-        // IQ2_S / IQ3_S: converted to int8 per matmul (GGML_VK_MMQID_W8=0: MMQ)
+        // IQ2_S / IQ3_S / MXFP4: converted to int8 per matmul (GGML_VK_MMQID_W8=0: MMQ)
         if (!(getenv("GGML_VK_MMQID_W8") && atoi(getenv("GGML_VK_MMQID_W8")) == 0)) {
             ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_id_w8, "mul_mmq_reg_id_w8", mul_mmq_reg_id_w8_len, mul_mmq_reg_id_w8_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), {64, 8, 1}, {64, 1}, 1, false, true, 16);
             ggml_vk_create_pipeline(device, device->pipeline_cvt_iq2_s_w8, "cvt_iq2_s_w8", cvt_iq2_s_w8_len, cvt_iq2_s_w8_data, "main", 3, 3 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
             ggml_vk_create_pipeline(device, device->pipeline_cvt_iq3_s_w8, "cvt_iq3_s_w8", cvt_iq3_s_w8_len, cvt_iq3_s_w8_data, "main", 3, 3 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
+            ggml_vk_create_pipeline(device, device->pipeline_mmq_reg_id_w8f, "mul_mmq_reg_id_w8f", mul_mmq_reg_id_w8f_len, mul_mmq_reg_id_w8f_data, "main", 5, sizeof(vk_mat_mat_id_push_constants), {64, 8, 1}, {64, 1}, 1, false, true, 16);
+            ggml_vk_create_pipeline(device, device->pipeline_cvt_mxfp4_w8, "cvt_mxfp4_w8", cvt_mxfp4_w8_len, cvt_mxfp4_w8_data, "main", 3, 3 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
         }
     }
 #endif
@@ -9717,22 +9719,27 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         ggml_vk_dim01_contiguous(src0) && ne10 % 256 == 0 && ggml_nbytes(src0) <= ctx->device->properties.limits.maxStorageBufferRange) {
         pipeline = ctx->device->pipeline_mmq_reg_id_q3_k;
     }
-    // MoE IQ2_S / IQ3_S: experts converted to int8 (1.125 bytes per weight) into prealloc_x, then the register matmul,
-    // as many experts at a time as fit in GGML_VK_MMQID_W8_MB (default 256); from GGML_VK_MMQID_W8_MIN_TOKENS tokens
-    // (default 1536; Xe-LPG: the conversion costs as much as the matmul saves at about 1024 tokens)
+    // MoE IQ2_S / IQ3_S / MXFP4: experts converted to int8 (1.125 bytes per weight) into prealloc_x, then the register
+    // matmul, as many experts at a time as fit in GGML_VK_MMQID_W8_MB (default 256). The conversion costs per weight and
+    // the matmul saves per row, so the threshold is the mean rows per expert, tokens * used / experts
+    // (GGML_VK_MMQID_W8_MIN_ROWS, default 48; Xe-LPG gpt-oss-20b MXFP4: 32 rows -11%, 64 rows +6%, Gemma-4 64 rows +8%)
     static const uint64_t w8_cap = (getenv("GGML_VK_MMQID_W8_MB") ? strtoull(getenv("GGML_VK_MMQID_W8_MB"), nullptr, 10) : 256) << 20;
-    static const uint64_t w8_min_tokens = getenv("GGML_VK_MMQID_W8_MIN_TOKENS") ? strtoull(getenv("GGML_VK_MMQID_W8_MIN_TOKENS"), nullptr, 10) : 1536;
+    static const char * w8_rows_env = getenv("GGML_VK_MMQID_W8_MIN_ROWS");
+    const bool w8_fp4 = src0->type == GGML_TYPE_MXFP4;
+    const uint64_t w8_min_rows = w8_rows_env ? strtoull(w8_rows_env, nullptr, 10) : 48;
     vk_pipeline w8_cvt = src0->type == GGML_TYPE_IQ2_S ? ctx->device->pipeline_cvt_iq2_s_w8 :
-                               src0->type == GGML_TYPE_IQ3_S ? ctx->device->pipeline_cvt_iq3_s_w8 : nullptr;
+                         src0->type == GGML_TYPE_IQ3_S ? ctx->device->pipeline_cvt_iq3_s_w8 :
+                         w8_fp4 ? ctx->device->pipeline_cvt_mxfp4_w8 : nullptr;
+    vk_pipeline w8_mm = w8_fp4 ? ctx->device->pipeline_mmq_reg_id_w8f : ctx->device->pipeline_mmq_reg_id_w8;
     const uint64_t w8_exp_sz = ne01 * ne10 + ne01 * ne10 / 8;
     const uint64_t w8_cap_eff = std::min<uint64_t>(w8_cap, ctx->device->properties.limits.maxStorageBufferRange);
     const uint64_t w8_n = std::max<uint64_t>(1, std::min<uint64_t>(n_as, w8_cap_eff / w8_exp_sz)); // experts per step
     const uint64_t w8_sz = w8_n * w8_exp_sz;
-    const bool use_w8 = w8_cvt && ctx->device->pipeline_mmq_reg_id_w8 && quantize_y && !qx_needs_dequant && ne12 >= w8_min_tokens &&
-                        ggml_is_contiguous(src0) && ne10 % 256 == 0 && ne01 % 16 == 0 &&
+    const bool use_w8 = w8_cvt && w8_mm && quantize_y && !qx_needs_dequant && (uint64_t)nei0 * nei1 >= w8_min_rows * n_as &&
+                        ggml_is_contiguous(src0) && ne10 % (w8_fp4 ? 32 : 256) == 0 && ne01 % 16 == 0 &&
                         w8_sz <= w8_cap_eff;
     if (use_w8) {
-        pipeline = ctx->device->pipeline_mmq_reg_id_w8;
+        pipeline = w8_mm;
     }
 
     const uint32_t bn = pipeline->wg_denoms[1];
@@ -9983,7 +9990,7 @@ static void ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             const uint64_t groups = n * ne01 / 16;
-            struct { uint32_t nb, m, r_off; } cpc = { (uint32_t)(ne10 / 256), (uint32_t)(n * ne01), (uint32_t)(e0 * ne01) };
+            struct { uint32_t nb, m, r_off; } cpc = { (uint32_t)(ne10 / (w8_fp4 ? 32 : 256)), (uint32_t)(n * ne01), (uint32_t)(e0 * ne01) };
             ggml_vk_dispatch_pipeline(ctx, subctx, w8_cvt,
                 { vk_subbuffer{ d_Qx_w8, qx_buf_offset_w8, ggml_nbytes(src0) }, vk_subbuffer{ ctx->prealloc_x, 0, n * ne01 * ne10 },
                   vk_subbuffer{ ctx->prealloc_x, n * ne01 * ne10, n * ne01 * ne10 / 8 } }, cpc,

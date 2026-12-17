@@ -1,0 +1,88 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// MXFP4 blocks of some experts to the int8 layout of mul_mmq_reg_id (W8F): the doubled E2M1 values (-12..12, exact)
+// as int8 [rows / 16][K / 32][2][16] uvec4, then per 32 values the f32 scale e8m0 / 2 as uint bits [rows / 16][K / 32][16].
+// Rows are counted over the experts (row + expert * M), from r_off.
+// A workgroup converts 16 rows over all of K, 8 blocks (256 values) at a time through shared memory. The 17-byte
+// blocks are 1-byte aligned: each row's 136 bytes are read as aligned words and shifted.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A { uint data_a[]; };
+layout(binding = 1) writeonly buffer W { uvec4 data_w[]; };
+layout(binding = 2) writeonly buffer WS { uint data_ws[]; };
+
+layout(push_constant) uniform parameter {
+    uint nb;    // 32-value blocks per row
+    uint m;     // rows to convert
+    uint r_off; // first row
+} p;
+
+const uint BB = 17; // e, qs[16]
+const uint RW = 35; // words per row and step: 136 bytes plus up to 3 bytes of shift
+
+shared uint sh[16 * RW];
+
+uint sh_u32(const uint base, const uint o) {
+    const uint s = 8 * (o % 4);
+    const uint w = base + o / 4;
+    return s == 0 ? sh[w] : (sh[w] >> s) | (sh[w + 1] << (32 - s));
+}
+
+// 4 E2M1 codes (one per byte, 0..15) to the int8 values 2 * fp4: 0 1 2 3 4 6 8 12, bit 3 the sign
+uint fp4x4(const uint c) {
+    uint r = 0;
+    [[unroll]] for (uint j = 0; j < 4; j++) {
+        const uint n = (c >> (8 * j)) & 0xF;
+        const uint m = n & 7;
+        uint v = ((m < 4 ? 0x03020100u : 0x0C080604u) >> (8 * (m & 3))) & 0xFF;
+        v = (n & 8) != 0 ? (0x100 - v) & 0xFF : v;
+        r |= v << (8 * j);
+    }
+    return r;
+}
+
+void main() {
+    const uint rg = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    const uint r0 = rg * 16;
+    if (r0 >= p.m) {
+        return;
+    }
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ib = tid / 16; // block in the step
+    const uint rl = tid % 16;
+    const uint row_bytes = p.nb * BB;
+    const uint nw = data_a.length();
+
+    for (uint kb = 0; kb < p.nb; kb += 8) {
+        barrier();
+        for (uint i = tid; i < 16 * RW; i += 128) {
+            const uint l = i / RW;
+            const uint c = i % RW;
+            const uint w = ((p.r_off + r0 + l) * row_bytes + kb * BB) / 4 + c;
+            sh[i] = r0 + l < p.m && w < nw ? data_a[w] : 0;
+        }
+        barrier();
+        if (r0 + rl >= p.m || kb + ib >= p.nb) {
+            continue;
+        }
+
+        const uint o = ((p.r_off + r0 + rl) * row_bytes + kb * BB) % 4 + ib * BB; // byte in the row's words
+        const uint base = rl * RW;
+        const uint e = sh_u32(base, o) & 0xFF;
+        // e8m0 / 2 = 2^(e - 128) as f32; e = 0 is 2^-127 in e8m0_to_fp32
+        const float d = 0.5 * uintBitsToFloat(e == 0 ? 0x00400000u : e << 23);
+        uint q[4];
+        [[unroll]] for (uint j = 0; j < 4; j++) {
+            q[j] = sh_u32(base, o + 1 + 4 * j);
+        }
+        const uint g = rg * p.nb + kb + ib;
+        data_w[g * 32 + rl] = uvec4(fp4x4(q[0] & 0x0F0F0F0F), fp4x4(q[1] & 0x0F0F0F0F),
+                                    fp4x4(q[2] & 0x0F0F0F0F), fp4x4(q[3] & 0x0F0F0F0F));
+        data_w[g * 32 + 16 + rl] = uvec4(fp4x4((q[0] >> 4) & 0x0F0F0F0F), fp4x4((q[1] >> 4) & 0x0F0F0F0F),
+                                         fp4x4((q[2] >> 4) & 0x0F0F0F0F), fp4x4((q[3] >> 4) & 0x0F0F0F0F));
+        data_ws[g * 16 + rl] = floatBitsToUint(d);
+    }
+}
