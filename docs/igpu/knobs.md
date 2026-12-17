@@ -29,7 +29,7 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
   (default: 2 for Q2_K / Q3_K on Xe-LPG iGPUs, 1 otherwise)
 - `GGML_VK_MMQID_REG=0` / `=1`: MoE Q2_K / Q3_K prefill with the register matmul (weights read in place) off / on (default:
   on for Xe-LPG iGPUs only; needs integer dot and subgroup size 16)
-- `GGML_VK_LPG_FA=0` / `=1`: prefill flash attention kernel for head size 128 and 256 with f16 K/V or a q8_0 cache
+- `GGML_VK_LPG_FA=0` / `=1`: prefill flash attention kernel for head size 128, 256 and 512 with f16 K/V or a q8_0 cache
   through an f16 copy (`flash_attn_lpg.comp`)
   off / on (default: on on Xe-LPG)
 - `GGML_VK_MMQID_W8=0`: MoE IQ2_S / IQ3_S prefill converted to int8 for the register matmul off (default: on where
