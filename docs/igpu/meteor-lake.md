@@ -570,7 +570,23 @@ Scratch 512 bytes; a form with q kept packed spilled 896 bytes and was 8% slower
 KLD against CPU logits (README-igpu.md and docs/igpu, 20 x 512): CPU -ub 256 0.00637 (95.75% same top), Vulkan
 before 0.00683 / 0.00654 (-ub 512 / 2048), with the kernel 0.00655 / 0.00641. lavapipe: FLASH_ATTN_EXT head size
 128, f16 K/V, with mask 139/139 (59 on the new kernel); a wrong broadcast lane in q.k or P.V fails all 59.
-Not covered yet: head size 256 / 512 (Qwen3.6, Gemma-4), the q8_0 cache.
+
+Head size 256 (`mtl-fa-lpg256.ps1`, `mtl-kld-lpg256.ps1`): the same kernel built with HSZ=256. 16 subgroups (256
+threads; S 4 keys and P.V 16 output dims per subgroup, the lanes load 4 keys x 4 chunks of K or V) spilled 416
+bytes; 8 subgroups (S 8 keys, P.V 32 dims, o 32 per lane) spilled 2,976 bytes and was the same speed or slower, so
+16 is kept. FLASH_ATTN_EXT at pp2048 -ub 2048 (perf logger): Qwen3.6-35B-A3B 420 -> 184 ms (1.64 -> 3.74 TFLOPS as
+counted), Gemma-4 26B-A4B head size 256 (sliding window) layers 1,342 -> 488 ms; its 5 global layers (head size 512,
+not covered) stay at 726 ms. t/s, `-fa 1` f16 cache, early pool, 2 rounds (the third did not finish):
+
+| t/s, before -> kernel (`-fa 0`) | pp512 | pp2048 -ub 2048 | pp512 at depth 16384 |
+|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 327-338 -> 308-336 (319-331) | 424-448 -> 447-475 (425-434) | 120 -> 213-225 (165-167) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 328 -> 363-367 (333-338) | 334-362 -> 405-418 (360) | 94-97 -> 98 (176-185) |
+
+KLD against CPU logits, Qwen3.6, 20 x 512: CPU -ub 256 0.01251, before 0.01390 / 0.01336 (-ub 512 / 2048), with the
+kernel 0.01413 / 0.01393, within one standard error (0.0004-0.0007). lavapipe: head size 256 76/76 (33 on the new
+kernel), a wrong broadcast lane in P.V fails 33; head size 128 still 139/139.
+Not covered yet: head size 512 (Gemma-4 global layers), the q8_0 cache.
 
 ## Flash attention per head size on Meteor Lake
 

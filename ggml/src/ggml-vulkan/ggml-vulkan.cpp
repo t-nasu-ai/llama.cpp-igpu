@@ -2099,8 +2099,9 @@ static bool ggml_vk_mmq_reg_enabled(const vk_device& device) {
     return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma;
 }
 
-// Prefill flash attention for head size 128 with f16 K / V (flash_attn_lpg.comp): K / V handed between lanes with
-// subgroupBroadcast, little shared memory. Xe-LPG: on, Qwen3-Coder-30B-A3B pp2048 -ub 2048 FLASH_ATTN_EXT 2.06 -> 0.90 s.
+// Prefill flash attention for head size 128 / 256 with f16 K / V (flash_attn_lpg.comp): K / V handed between lanes
+// with subgroupBroadcast, little shared memory. Xe-LPG: on, Qwen3-Coder-30B-A3B pp2048 -ub 2048 FLASH_ATTN_EXT
+// 2.06 -> 0.90 s, Gemma-4 26B-A4B head size 256 layers 1.34 -> 0.49 s.
 // GGML_VK_LPG_FA=0/1 turns it off/on.
 static bool ggml_vk_fa_lpg_enabled(const vk_device& device) {
     if (!device->subgroup_require_full_support || device->subgroup_min_size > 16 || device->subgroup_max_size < 16) {
@@ -4613,6 +4614,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     if (ggml_vk_fa_lpg_enabled(device)) {
         ggml_vk_create_pipeline(device, device->pipeline_fa_lpg, "flash_attn_lpg", flash_attn_lpg_len, flash_attn_lpg_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
+        // head size 256: 16 subgroups (S 4 keys, P.V 16 dims per subgroup); 8 subgroups spilled 2976 bytes
+        ggml_vk_create_pipeline(device, device->pipeline_fa_lpg256, "flash_attn_lpg256", flash_attn_lpg256_len, flash_attn_lpg256_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
     }
 
     for (uint32_t i = 0; i < p021_max_gqa_ratio; ++i) {
@@ -10922,9 +10925,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Only use mask opt when the mask is fairly large. This hasn't been tuned extensively.
     bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
-    // Xe-LPG prefill kernel for head size 128, f16 K/V (flash_attn_lpg.comp)
+    // Xe-LPG prefill kernel for head size 128 / 256, f16 K/V (flash_attn_lpg.comp)
     const uint32_t lpg_g = nek2 > 0 ? (uint32_t)(neq2 / nek2) : 0;
-    const bool use_lpg_fa = ctx->device->pipeline_fa_lpg && HSK == 128 && HSV == 128 && neq1 >= 16 && !kv_rows && !use_sparse &&
+    const vk_pipeline lpg_pipeline = HSK == 128 && HSV == 128 ? ctx->device->pipeline_fa_lpg :
+                                     HSK == 256 && HSV == 256 ? ctx->device->pipeline_fa_lpg256 : nullptr;
+    const bool use_lpg_fa = lpg_pipeline && neq1 >= 16 && !kv_rows && !use_sparse &&
                             !use_dequant_kv && bias_bins == 0 && q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
                             k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && mask && mask->type == GGML_TYPE_F16 &&
                             !sinks && max_bias == 0.0f && logit_softcap == 0.0f && nek2 == nev2 && lpg_g > 0 &&
@@ -11303,8 +11308,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         pcl.nb22 = (uint32_t)nbv2;
         pcl.nb23 = (uint32_t)nbv3;
         const uint32_t tok_per_wg = 16 / lpg_g;
-        ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_fa_lpg, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_fa_lpg,
+        vk_pipeline lp = lpg_pipeline;
+        ggml_pipeline_request_descriptor_sets(ctx, lp, 1);
+        ggml_vk_dispatch_pipeline(ctx, subctx, lp,
                                     {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf},
                                     pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 });
     } else if (xe_fa_opt) {
