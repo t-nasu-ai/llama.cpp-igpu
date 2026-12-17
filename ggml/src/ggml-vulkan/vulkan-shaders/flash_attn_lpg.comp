@@ -6,13 +6,13 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
 
-// Xe-LPG prefill flash attention, head size HSZ (128 / 256), f16 K/V, mask, no sinks / softcap / ALiBi.
+// Xe-LPG prefill flash attention, head size HSZ (128 / 256 / 512), f16 K/V, mask, no sinks / softcap / ALiBi.
 // K and V are read from global memory by the lanes (16 bytes each, several keys x 8-dim chunks per load) and handed
 // to the other lanes with subgroupBroadcast; shared memory holds only Q (f16), P and the row max / sum, so several
 // workgroups fit on an Xe-core. A workgroup takes 16 queries (G heads of one KV head x 16 / G tokens), SPG subgroups.
-// Per block of 64 keys: subgroup s computes S for keys KPS*s.. (lane = query), the row maxima and sums of the
+// Per block of BC keys: subgroup s computes S for keys KPS*s.. (lane = query), the row maxima and sums of the
 // subgroups are combined through shared memory, P goes to shared memory, then subgroup s accumulates output dims
-// DPS*s.. over the 64 keys.
+// DPS*s.. over the block.
 
 #ifndef HSZ
 #define HSZ 128
@@ -66,7 +66,10 @@ layout (push_constant) uniform parameter {
 } p;
 
 const uint HS = HSZ;
-const uint BC = 64;            // keys per block
+#ifndef FA_BC
+#define FA_BC 64
+#endif
+const uint BC = FA_BC;         // keys per block
 const uint HS8 = HS / 8;       // uvec4 (8 f16) per row
 const uint KPS = BC / SPG;     // keys per subgroup in S
 const uint SCH = 16 / KPS;     // 8-dim chunks per K load (lane: key lane % KPS, chunk lane / KPS)

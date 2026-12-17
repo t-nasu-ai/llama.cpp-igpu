@@ -933,6 +933,7 @@ struct vk_device_struct {
     // Xe-LPG prefill flash attention, head size 128
     vk_pipeline pipeline_fa_lpg;
     vk_pipeline pipeline_fa_lpg256;
+    vk_pipeline pipeline_fa_lpg512;
     vk_pipeline pipeline_cvt_iq2_s_w8;
     vk_pipeline pipeline_cvt_iq3_s_w8;
 
