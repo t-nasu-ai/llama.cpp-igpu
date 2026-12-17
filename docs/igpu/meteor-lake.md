@@ -605,7 +605,23 @@ on a q8_0 cache. KLD against CPU logits with an f16 cache (20 x 512): Qwen3-Code
 (CPU with a q8_0 cache 0.00723); Qwen3.6 0.01214 / 0.01186 at -ub 512, 0.01185 / 0.01179 at -ub 2048 (CPU q8_0
 0.01133). lavapipe: q8_0 head size 128 / 256 36/36 with local cases in the cache layout (the stock cases are not
 dense, so they do not take the copy); a wrong broadcast lane fails the 2 cases that take it.
-Not covered yet: head size 512 (Gemma-4 global layers).
+
+Head size 512 (`mtl-fa-lpg512.ps1`, Gemma-4 26B-A4B global layers: 16 Q / 2 KV heads): 32 subgroups (512 threads) keep
+P.V at 16 dims per subgroup. Blocks of 64 keys (S 2 keys per subgroup) spilled 416 bytes, blocks of 128 keys (S 4
+keys, half the barriers per key) 320 bytes, 16 subgroups (o 32 per lane) 3,520 bytes. FLASH_ATTN_EXT of the 5 global
+layers at pp2048 -ub 2048 (perf logger): generic 679 ms (1.01 TFLOPS as counted), 64-key blocks 178, 128-key blocks
+186, 16 subgroups 249; with a q8_0 cache 1,186 -> 174. The 128-key blocks are kept (fastest in t/s, least spill).
+t/s, 3 alternating rounds, `-fa 1`, early pool (head size 256 layers on the new kernel in every column):
+
+| Gemma-4 26B-A4B UD-IQ4_NL | 512 generic | 64-key | 128-key | 16 subgroups | `-fa 0` | q8_0 generic / 128-key |
+|---|---|---|---|---|---|---|
+| pp512 | 379.1 | 377.0 | 385.5 | 334.3 | 344.1 | 315.6 / 368.4 |
+| pp2048 -ub 2048 | 422.3 | 478.4 | 481.5 | 468.3 | 371.6 | 378.3 / 463.0 |
+| pp512 at depth 16384 | 103.2 | 228.9 | 231.3 | 203.9 | 178.8 | 80.3 / 219.2 |
+
+No KLD (Gemma 4 it is not a check on raw text, see mtp-kld.md); lavapipe: head size 512 f16 54/54, q8_0 12/12, a
+wrong broadcast lane in q.k fails the 29 f16 and 1 q8_0 cases on the new kernel. With this, flash attention on
+Meteor Lake is faster than `-fa 0` for every model measured.
 
 ## Flash attention per head size on Meteor Lake
 
