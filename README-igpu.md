@@ -233,8 +233,10 @@ at 9-15 TOPS dense; the upstream int8 XMX shader gives wrong results or is slowe
 - KV cache: q8_0 costs little speed now. Lunar Lake, Qwen3.6 at 16k context: prefill f16 472 / q8_0 445 t/s,
   token generation f16 29.0 / q8_0 27.2 t/s (before: 167 and 23.2). Meteor Lake: with `-fa 1` a q8_0 cache now
   prefills about as fast as f16 (it goes through a per-layer f16 copy into the new kernel), e.g. pp512 at depth 16384
-  f16 / q8_0: Qwen3-Coder 89.9 / 93.1 t/s (q8_0 before 28.4), Gemma-4 231 / 219 (before 80). f16 is still slightly
-  faster on Lunar Lake; with few
+  f16 / q8_0: Qwen3-Coder 89.9 / 93.1 t/s (q8_0 before 28.4), Gemma-4 231 / 219 (before 80). Token generation on
+  Meteor Lake at depth 16384: Qwen3.6 f16 17.7 / q8_0 17.8 t/s, but Gemma-4 13.1 / 11.4 (-13%: the q8_0 decode of
+  its head size 512 layers takes twice the time of f16), so for Gemma-4 tg keep f16 if the memory allows. f16 is
+  still slightly faster on Lunar Lake; with few
   attention layers (Qwen3.6: 10 of 40) the f16 cache is small, e.g. about 670 MB at 32k context.
 - Ternary Bonsai 2.5 27B (Q2_0): use the `-mtp` file with `--spec-type draft-mtp --spec-draft-n-min 0
   --spec-draft-n-max 7 --spec-draft-p-min 0.6` and Prism's sampling, `--temp 1.0 --top-k 20 --top-p 0.95`, plus

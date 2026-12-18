@@ -695,6 +695,24 @@ pp2 -19 to -61%, pp4 -4 to -49%, pp8 +5.6 to +11% (Qwen3-Coder depth 16384 19.04
 MTP drafts of 2-4 tokens keep the current path. lavapipe: 60 few-token cases (hs 128/256/512, f16 and q8_0, 1-8
 tokens, dense K/V) pass; a wrong broadcast lane fails the cases at or above the new thresholds.
 
+Flash attention in an MTP verify step and in token generation at depth 16384 (`mtl-fa-mtp-q8tg.ps1`, 0bd0c0116, perf
+logger, one graph of N tokens, f16 cache, `-fa 1`). The current path reads the keys once per token, so its time grows
+with N almost linearly, while the other ops grow much less:
+
+| model | N = 1 (tg) | 2 | 3 | 4 | 5 | 8 |
+|---|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B, FA ms / all ms | 9.3 / 63 (15%) | 15.1 / 82 (18%) | 24.4 / 96 (25%) | 29.6 / 111 (27%) | 38.9 / 130 (30%) | 63.0 / 187 (34%) |
+| Ternary Bonsai 2.5 27B Q2_0 | 31.9 / 229 (14%) | 52.2 / 211 (25%) | | 99.8 / 267 (37%) | | 192.1 / 379 (51%) |
+
+A kernel that reads the keys once for all N tokens and splits them over workgroups (split-K) would keep N = 4 close
+to the tg cost: about 60 of 267 ms per Bonsai verify step and 18 of 111 ms for Qwen3.6 at 16k (see roadmap.md).
+
+Token generation with a q8_0 cache at depth 16384, tg128, 3 alternating rounds: Qwen3.6-35B-A3B f16 17.66 / q8_0
+17.79 t/s (+0.8%), Gemma-4 26B-A4B 13.13 / 11.43 (-12.9%). One tg graph: Qwen3.6's head size 256 layers 946 / 866 us
+per call, Gemma-4's head size 256 sliding layers 212 / 192 us, but its head size 512 global layers 1,969 / 3,964 us
+(68 MB f16 at 35 GB/s, 36 MB q8_0 at 9 GB/s): flash attention per token 15.2 / 24.6 ms. The q8_0 decode path is slow
+only for head size 512.
+
 ## Flash attention per head size on Meteor Lake
 
 At depth 16384 the flash attention of Gemma-4 (head size 512 in its 5 global layers) and gpt-oss (head size 64) was

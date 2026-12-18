@@ -35,6 +35,12 @@
   (see "Dense 27-31B models"), probably too few workgroups with 2 KV heads. Choosing the shape by KV heads x head size
   needs a second phase 2 pipeline chosen at dispatch; not planned unless a model loses more.
 - Meteor Lake: Q2_0 MMVQ not measured (fp16 path by default; `q2_0-probe.ps1` compares it with `GGML_VK_FORCE_MMVQ=1`).
+- Meteor Lake, flash attention with few tokens at long context: `flash_attn_lpg` with a split over the keys (partial
+  max, sum and output per range of keys, then a reduce like upstream's split-K). The current path reads the keys once
+  per token: at depth 16384 an MTP verify step of 4 tokens spends 37% in flash attention (Ternary Bonsai 27B, 99.8 of
+  267 ms; tg 31.9 ms) and Qwen3.6 27% (29.6 of 111 ms). Reading the keys once for all tokens could save about 60 and
+  18 ms per step. The same kernel with a native q8_0 read would also fix the slow q8_0 decode of head size 512
+  (Gemma-4 global layers 3,964 us per call against 1,969 with f16, tg -13% at 16k). See meteor-lake.md.
 
 ## Not planned
 
