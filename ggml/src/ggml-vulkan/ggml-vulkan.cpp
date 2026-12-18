@@ -10590,7 +10590,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                               (HSK == 512 && ctx->device->pipeline_fa_lpg512)) &&
                              !kv_rows && mask && !sinks && ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
                              nek2 > 0 && neq2 % nek2 == 0 && 16 % (neq2 / nek2) == 0;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    // tokens from which a q8_0 cache goes through the f16 copy into flash_attn_lpg (GGML_VK_LPG_FA_Q8_MIN_N). Xe-LPG,
+    // KV 4096 and 16384 alike: head size 128 from 8, 256 from 16 (8 query heads per KV head) or 32 (2), 512 from 2;
+    // the q8_0 path below it is slow from 16 tokens on (hs 512 at 32 tokens 6.5x)
+    static const char * lpg_q8_env = getenv("GGML_VK_LPG_FA_Q8_MIN_N");
+    const uint32_t lpg_q8_min_n = lpg_q8_env ? (uint32_t) atoi(lpg_q8_env) :
+                                  HSK == 128 ? 8 : HSK == 256 ? (nek2 > 0 && neq2 / nek2 >= 8 ? 16 : 32) : 2;
+    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= (lpg_q8_cand ? lpg_q8_min_n : 64) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -10782,7 +10788,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                      HSK == 512 && HSV == 512 ? ctx->device->pipeline_fa_lpg512 : nullptr;
     const bool lpg_kv_f16 = k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !use_dequant_kv;
     const bool lpg_kv_q8 = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && use_dequant_kv && !kv_raw_strided;
-    const bool use_lpg_fa = lpg_pipeline && neq1 >= 16 && !kv_rows && !use_sparse && (lpg_kv_f16 || lpg_kv_q8) &&
+    // tokens from which flash_attn_lpg runs with an f16 cache (GGML_VK_LPG_FA_MIN_N). Xe-LPG: from 8 (1.4-2.6x at 8
+    // tokens, 0.73-0.93x at 4), head size 512 from 4 (1.25x); it has no split over the keys, so fewer tokens lose.
+    // A q8_0 cache uses the threshold of the f16 copy above.
+    static const char * lpg_min_env = getenv("GGML_VK_LPG_FA_MIN_N");
+    const uint32_t lpg_min_n = lpg_min_env ? (uint32_t) atoi(lpg_min_env) : HSK == 512 ? 4 : 8;
+    const bool use_lpg_fa = lpg_pipeline && (lpg_kv_q8 || neq1 >= lpg_min_n) && !kv_rows && !use_sparse && (lpg_kv_f16 || lpg_kv_q8) &&
                             bias_bins == 0 && q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
                             mask && mask->type == GGML_TYPE_F16 &&
                             !sinks && max_bias == 0.0f && logit_softcap == 0.0f && nek2 == nev2 && lpg_g > 0 &&
