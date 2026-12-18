@@ -670,6 +670,31 @@ No KLD (Gemma 4 it is not a check on raw text, see mtp-kld.md); lavapipe: head s
 wrong broadcast lane in q.k fails the 29 f16 and 1 q8_0 cases on the new kernel. With this, flash attention on
 Meteor Lake is faster than `-fa 0` for every model measured.
 
+Few tokens (`mtl-fa-small.ps1`: MTP drafts, small ubatches). `flash_attn_lpg` has no split over the keys, so with few
+tokens it runs few workgroups. FLASH_ATTN_EXT per call (test-backend-ops perf with the attention shapes of the models,
+median of 3 alternating rounds), the current path vs `flash_attn_lpg` from 1 token, as current / lpg; the crossover is
+the same at KV 4096 and 16384:
+
+| shape (hs, KV heads x query heads) | cache | 1 token | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|---|
+| Qwen3-Coder 128, 4 x 8, KV 16384 | f16 | 0.22x | 0.40x | 0.77x | 1.54x | 1.06x | 1.20x |
+| | q8_0 | 0.25x | 0.41x | 0.72x | 1.21x | 2.43x | 3.41x |
+| Qwen3.6 256, 2 x 8, KV 16384 | f16 | 0.21x | 0.37x | 0.75x | 1.44x | 0.99x | 1.02x |
+| | q8_0 | 0.17x | 0.21x | 0.40x | 0.77x | 1.47x | 2.37x |
+| Gemma-4 sliding 256, 8 x 2, KV 4096 | f16 | 0.49x | 0.45x | 0.82x | 2.62x | 1.01x | 0.98x |
+| | q8_0 | 0.20x | 0.34x | 0.34x | 0.46x | 0.81x | 1.39x |
+| Gemma-4 global 512, 2 x 8, KV 16384 | f16 | 0.41x | 0.66x | 1.25x | 2.46x | 1.09x | 1.08x |
+| | q8_0 | 0.70x | 1.15x | 2.22x | 4.46x | 5.85x | 6.41x |
+
+(x = current time / lpg time; above 1 lpg is faster.) The current f16 path is slow at 8 tokens (slower than at 16),
+and the q8_0 path without the f16 copy is slow from 16 tokens up to the old copy threshold of 64 (hs 512 at 32 tokens
+86.7 ms against 13.5). New defaults: an f16 cache from 8 tokens (head size 512 from 4) instead of 16; a q8_0 cache
+from 8 (128), 16 or 32 (256, by query heads per KV head) and 2 (512) instead of 64 (`GGML_VK_LPG_FA_MIN_N`,
+`GGML_VK_LPG_FA_Q8_MIN_N`). llama-bench `-fa 1`, f16 cache, ppN with `-ub` N, 3 rounds, lpg from 1 token vs current:
+pp2 -19 to -61%, pp4 -4 to -49%, pp8 +5.6 to +11% (Qwen3-Coder depth 16384 19.04 -> 20.87, Qwen3.6 39.20 -> 42.04).
+MTP drafts of 2-4 tokens keep the current path. lavapipe: 60 few-token cases (hs 128/256/512, f16 and q8_0, 1-8
+tokens, dense K/V) pass; a wrong broadcast lane fails the cases at or above the new thresholds.
+
 ## Flash attention per head size on Meteor Lake
 
 At depth 16384 the flash attention of Gemma-4 (head size 512 in its 5 global layers) and gpt-oss (head size 64) was
