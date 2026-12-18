@@ -542,6 +542,13 @@ Gemma-4 IQ3_S gate_up (k=2816) and IQ4_NL down (k=704) were tried with the defau
 splits and subgroup 8/16/32; none beat fp16 in tg128 (Gemma-4 fp16 15.09, MMVQ 14.70-14.95), so they stay on fp16. Per-op times from the perf logger did not predict tg here (it runs one
 op at a time): some shapes were faster per call and 20% slower in tg.
 
+IQ4_NL MoE with word loads, tried and not kept (`mtl-iq4nl-mmvq.ps1`, Gemma-4 26B-A4B UD-IQ4_NL, down m=2816 k=704,
+00b38e118 with a probe). Like MXFP4: one 18-byte block per lane read as 5 aligned words, the table in shared memory
+(v2) or in 4 constant words picked per value (v3, 9292 instructions, no spill). The perf logger showed the down at
+311 us (29 GB/s) on fp16, 339 on MMVQ as it is, 254 (v2) and 191-202 (v3, 46-47 GB/s), but tg128 (5 alternating
+rounds) did not follow: fp16 16.03, MMVQ 15.66, v2 16.05, v3 15.65 / 2 rows 16.19 / 4 rows 16.43 (+2.5%, inside the
+noise). IQ4_NL stays on fp16.
+
 MXFP4 MoE mat-vec with word loads (`mtl-mxfp4-mmvq.ps1`, gpt-oss-20b UD-Q4_K_XL, m=2880 k=2880, 4 of 32 experts).
 The shader before read 8 values per lane: 4 single-byte loads from the 17-byte block, the scale byte, and a
 shared-memory table per value; it ran at 48 GB/s. Now a lane takes a whole 32-value block, reads it as 5 aligned
