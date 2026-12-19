@@ -5,6 +5,7 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
 // Xe-LPG prefill flash attention, head size HSZ (128 / 256 / 512), f16 K/V, mask, no sinks / softcap / ALiBi.
 // K and V are read from global memory by the lanes (16 bytes each, several keys x 8-dim chunks per load) and handed
@@ -16,6 +17,8 @@
 // Per block of BC keys: subgroup s computes S for keys KPS*s.. (lane = query), the row maxima and sums of the
 // subgroups are combined through shared memory, P goes to shared memory, then subgroup s accumulates output dims
 // DPS*s.. over the block.
+// KV_Q8: K and V are q8_0 (34-byte blocks: f16 scale, 32 x int8), read as 16-bit words: an 8-dim chunk is the scale
+// and 4 words. Strides nb11 / nb21 are then in 16-bit words.
 
 #ifndef HSZ
 #define HSZ 128
@@ -28,8 +31,13 @@
 layout(local_size_x = NT, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer Q {float data_q[];};
+#ifdef KV_Q8
+layout (binding = 1) readonly buffer K {uint16_t data_kq[];};
+layout (binding = 2) readonly buffer V {uint16_t data_vq[];};
+#else
 layout (binding = 1) readonly buffer K {uvec4 data_k4[];};
 layout (binding = 2) readonly buffer V {uvec4 data_v4[];};
+#endif
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
 layout (binding = 5) writeonly buffer O {float data_o[];};
 
@@ -94,6 +102,29 @@ void unpack8(const uvec4 u, out float f[8]) {
     t = unpackHalf2x16(u.z); f[4] = t.x; f[5] = t.y;
     t = unpackHalf2x16(u.w); f[6] = t.x; f[7] = t.y;
 }
+
+#ifdef KV_Q8
+// 8 int8 (4 16-bit words) times the block scale
+void q8chunk(const uint q0, const uint q1, const uint q2, const uint q3, const float d, out float f[8]) {
+    f[0] = d * float(int(q0 << 24) >> 24); f[1] = d * float(int(q0 << 16) >> 24);
+    f[2] = d * float(int(q1 << 24) >> 24); f[3] = d * float(int(q1 << 16) >> 24);
+    f[4] = d * float(int(q2 << 24) >> 24); f[5] = d * float(int(q2 << 16) >> 24);
+    f[6] = d * float(int(q3 << 24) >> 24); f[7] = d * float(int(q3 << 16) >> 24);
+}
+// 8-dim chunk c of a q8_0 row starting at 16-bit word w
+void load_k8(const uint w, const uint c, out float f[8]) {
+    const uint b = w + 17 * (c / 4);
+    const uint q = b + 1 + 4 * (c % 4);
+    q8chunk(uint(data_kq[q]), uint(data_kq[q + 1]), uint(data_kq[q + 2]), uint(data_kq[q + 3]),
+            float(uint16BitsToHalf(data_kq[b])), f);
+}
+void load_v8(const uint w, const uint c, out float f[8]) {
+    const uint b = w + 17 * (c / 4);
+    const uint q = b + 1 + 4 * (c % 4);
+    q8chunk(uint(data_vq[q]), uint(data_vq[q + 1]), uint(data_vq[q + 2]), uint(data_vq[q + 3]),
+            float(uint16BitsToHalf(data_vq[b])), f);
+}
+#endif
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -193,10 +224,18 @@ void main() {
             sv[jj] = 0.0;
         }
         const uint kj = j0 + KPS * s + lk;
+#ifdef KV_Q8
+        const uint kbase = k_off + min(kj, p.KV - 1) * p.nb11;
+#else
         const uint kbase = (k_off + min(kj, p.KV - 1) * p.nb11) / 8;
+#endif
         for (uint dcc = 0; dcc < HS8 / SCH; dcc++) {
             float kf[8];
+#ifdef KV_Q8
+            load_k8(kbase, SCH * dcc + lc, kf);
+#else
             unpack8(data_k4[kbase + SCH * dcc + lc], kf);
+#endif
             [[unroll]] for (uint h = 0; h < SCH; h++) {
                 float qv[8];
                 unpack8(qsh[SCH * dcc + h][lane], qv);
@@ -251,7 +290,11 @@ void main() {
         for (uint kk = 0; kk < BC / PK; kk++) {
             const uint vj = min(j0 + PK * kk + vk, p.KV - 1);
             float vf[8];
+#ifdef KV_Q8
+            load_v8(v_off + vj * p.nb21, PCH * s + vc, vf);
+#else
             unpack8(data_v4[(v_off + vj * p.nb21) / 8 + PCH * s + vc], vf);
+#endif
             [[unroll]] for (uint jj = 0; jj < PK; jj++) {
                 const float pj = psh[PK * kk + jj][lane];
                 [[unroll]] for (uint h = 0; h < PCH; h++) {
