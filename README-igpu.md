@@ -66,31 +66,32 @@ Optimizer mode is not visible there (WMI and the registry show "Balanced" while 
 
 ### Meteor Lake: upstream vs this fork
 
-`bench-compare.ps1`, 2026-12-16: Core Ultra 5 135H, driver 32.0.101.9028, on AC. Upstream ee46715 vs this fork
-e265980 (on upstream 4066b9d), `llama-bench` defaults (`-ub 512`, no early pool), 3 alternating rounds (2 at depth
+`bench-compare.ps1`, 2026-12-19: Core Ultra 5 135H, driver 32.0.101.9028, on AC. Upstream ee46715 vs this fork
+00b38e118 (on upstream 4066b9d), `llama-bench` defaults (`-ub 512`, no early pool), 3 alternating rounds (2 at depth
 16384), mean t/s:
 
 | model | pp512 upstream | pp512 fork | tg128 upstream | tg128 fork |
 |---|---|---|---|---|
-| Qwen3.6-35B-A3B UD-IQ2_XXS | 74.2 | 330.6 (4.46x) | 19.6 | 23.6 (1.20x) |
-| Qwen3.6-35B-A3B UD-IQ3_S | 78.0 | 328.1 (4.21x) | 17.7 | 19.8 (1.12x) |
-| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 35.3 | 425.3 (12.0x) | 17.1 | 29.0 (1.70x) |
-| Gemma-4 26B-A4B UD-IQ4_NL | 81.3 | 327.2 (4.03x) | 14.2 | 15.8 (1.12x) |
-| gpt-oss-20b UD-Q4_K_XL | 282.6 | 322.7 (1.14x) | 19.7 | 19.8 (1.00x) |
-| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 49.3 | 131.4 (2.66x) | 13.6 | 16.2 (1.19x) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 74.9 | 365.9 (4.89x) | 19.7 | 24.6 (1.25x) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 77.6 | 337.3 (4.35x) | 18.0 | 20.1 (1.12x) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 35.2 | 463.0 (13.2x) | 19.2 | 31.9 (1.67x) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 86.4 | 355.4 (4.11x) | 14.9 | 15.8 (1.06x) |
+| gpt-oss-20b UD-Q4_K_XL | 297.6 | 345.8 (1.16x) | 20.3 | 26.3 (1.30x) |
+| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 49.2 | 222.5 (4.53x) | 13.7 | 16.7 (1.22x) |
+| Gemma-4, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 42.7 | 192.7 (4.51x) | 9.4 | 11.5 (1.23x) |
 
 pp2048 with `-ub 2048`, the fork with `GGML_VK_EARLY_POOL_MB=4096` (`bench-compare.ps1 -OnlyUb -ForkPoolMB 4096`,
-second session the same day): Qwen3.6 UD-IQ2_XXS 96.3 -> 442.3 (4.59x), UD-IQ3_S 114.0 -> 435.0 (3.81x),
-Qwen3-Coder 54.0 -> 388.1 (7.18x), Gemma-4 98.2 -> 347.5 (3.54x), gpt-oss 311.5 -> 357.2 (1.15x). The MoE IQ2_S /
-IQ3_S int8 path runs only from 1536 tokens, so it shows here and not in pp512.
+a later session the same day; the Gemma-4 depth row from a third with `-OnlyLong`): Qwen3.6 UD-IQ2_XXS 109.6 ->
+487.8 (4.45x), UD-IQ3_S 115.4 -> 477.1 (4.14x), Qwen3-Coder 54.1 -> 453.1 (8.38x), Gemma-4 101.9 -> 475.7 (4.67x),
+gpt-oss 343.3 -> 443.3 (1.29x).
 
-Upstream's MoE Q2_K / Q3_K prefill is very slow on Meteor Lake (Qwen3-Coder pp512 about 35 t/s), hence the 12x; the
-fork's result was checked against CPU logits (mean KLD 0.0058, MMQ 0.0056, CPU noise floor 0.0062, meteor-lake.md).
-In this release gpt-oss keeps its MXFP4 experts on MMQ (int8 conversion added later): the register matmuls cover Q8_0 / Q4_K / Q5_K / Q6_K dense and Q2_K / Q3_K /
-IQ2_S / IQ3_S MoE, so gpt-oss gains little. Token generation was not changed on Meteor Lake since the table before
-(2026-12-04: tg128 24.8 / 21.3 / 31.8 / 16.0 / 22.4, upstream 20.2 / 18.5 / 19.4 / 15.1 / 20.2); both builds are
-lower this time, which is the machine state. Meteor Lake runs vary 5-20% with heat; the ratios hold better than the
-absolute numbers.
+Upstream's MoE Q2_K / Q3_K prefill is very slow on Meteor Lake (Qwen3-Coder pp512 about 35 t/s), hence the 13x; the
+fork's result was checked against CPU logits (meteor-lake.md). Against the table of 2026-12-16 (release
+igpu-b13141-3c79734): the depth 16384 prefill went from 2.66x to 4.53x (flash_attn_lpg with the f16 copy of the
+q8_0 cache), gpt-oss tg128 from 1.00x to 1.30x (MXFP4 mat-vec) and pp2048 from 1.15x to 1.29x (MXFP4 int8
+conversion), Gemma-4 pp2048 from 3.54x to 4.67x (head size 256 / 512 flash attention). Gemma-4 tg at depth 16384 is
+measured with a q8_0 cache here; with f16 it is about 15% faster (see the KV cache note above). Meteor Lake runs vary
+5-20% with heat; the ratios hold better than the absolute numbers.
 
 ### Lunar Lake: upstream vs this fork
 

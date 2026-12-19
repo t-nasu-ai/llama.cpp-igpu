@@ -83,38 +83,38 @@ def save(fig, name, note):
 
 
 # ---------------- Meteor Lake ----------------
-# bench-compare.ps1, 2026-12-16: Core Ultra 5 135H, driver 32.0.101.9028, upstream ee46715 vs fork e265980 (on
-# 4066b9d), 3 alternating rounds at depth 0 (2 at depth 16384), means. pp2048 from a second session the same day
-# (-OnlyUb -ForkPoolMB 4096).
+# bench-compare.ps1, 2026-12-19: Core Ultra 5 135H, driver 32.0.101.9028, upstream ee46715 vs fork 00b38e118 (on
+# 4066b9d), 3 alternating rounds at depth 0 (2 at depth 16384), means. pp2048 (-OnlyUb -ForkPoolMB 4096) and the
+# Gemma-4 depth run (-OnlyLong) from later sessions the same day.
 MTL_MODELS = ["Qwen3.6-35B-A3B UD-IQ2_XXS", "Qwen3.6-35B-A3B UD-IQ3_S", "Qwen3-Coder-30B-A3B UD-Q2_K_XL",
               "Gemma-4 26B-A4B UD-IQ4_NL", "gpt-oss-20b UD-Q4_K_XL"]
-fig, axs = plt.subplots(4, 1, figsize=(8.2, 14.6), facecolor=SURFACE,
-                        gridspec_kw={"height_ratios": [5, 5, 5, 2.2], "hspace": 0.75})
+fig, axs = plt.subplots(4, 1, figsize=(8.2, 15.4), facecolor=SURFACE,
+                        gridspec_kw={"height_ratios": [5, 5, 5, 3.4], "hspace": 0.75})
 panel(axs[0], "Prefill",
       "pp512, llama-bench defaults · 3 alternating rounds, mean",
       MTL_MODELS,
-      [("upstream ee46715", BASE, [74.2, 78.0, 35.3, 81.3, 282.6]),
-       ("this fork e265980", FORK, [330.6, 328.1, 425.3, 327.2, 322.7])])
+      [("upstream ee46715", BASE, [74.9, 77.6, 35.2, 86.4, 297.6]),
+       ("this fork 00b38e1", FORK, [365.9, 337.3, 463.0, 355.4, 345.8])])
 panel(axs[1], "Prefill, 2048-token batches",
       "pp2048 -ub 2048 · fork with GGML_VK_EARLY_POOL_MB=4096 · 3 alternating rounds, mean",
       MTL_MODELS,
-      [("upstream ee46715", BASE, [96.3, 114.0, 54.0, 98.2, 311.5]),
-       ("this fork e265980", FORK, [442.3, 435.0, 388.1, 347.5, 357.2])])
+      [("upstream ee46715", BASE, [109.6, 115.4, 54.1, 101.9, 343.3]),
+       ("this fork 00b38e1", FORK, [487.8, 477.1, 453.1, 475.7, 443.3])])
 panel(axs[2], "Token generation",
       "tg128, llama-bench defaults · 3 alternating rounds, mean",
       MTL_MODELS,
-      [("upstream ee46715", BASE, [19.6, 17.7, 17.1, 14.2, 19.7]),
-       ("this fork e265980", FORK, [23.6, 19.8, 29.0, 15.8, 19.8])])
+      [("upstream ee46715", BASE, [19.7, 18.0, 19.2, 14.9, 20.3]),
+       ("this fork 00b38e1", FORK, [24.6, 20.1, 31.9, 15.8, 26.3])])
 panel(axs[3], "Long context: 16k tokens in the KV cache",
-      "Qwen3.6-35B-A3B UD-IQ3_S, -d 16384 -fa 1 -ctk q8_0 -ctv q8_0 · 2 alternating rounds",
-      ["pp512", "tg128"],
-      [("upstream ee46715", BASE, [49.3, 13.6]),
-       ("this fork e265980", FORK, [131.4, 16.2])])
+      "-d 16384 -fa 1 -ctk q8_0 -ctv q8_0 · 2 alternating rounds",
+      ["Qwen3.6-35B-A3B IQ3_S pp512", "Qwen3.6-35B-A3B IQ3_S tg128", "Gemma-4 26B-A4B pp512", "Gemma-4 26B-A4B tg128"],
+      [("upstream ee46715", BASE, [49.2, 13.7, 42.7, 9.4]),
+       ("this fork 00b38e1", FORK, [222.5, 16.7, 192.7, 11.5])])
 fig.suptitle("Meteor Lake (Core Ultra 5 135H, Arc Xe-LPG iGPU) · llama.cpp-igpu", x=0.01, ha="left",
              fontsize=14, fontweight="bold", y=0.99)
-fig.subplots_adjust(left=0.34, right=0.97, top=0.905, bottom=0.06)
+fig.subplots_adjust(left=0.34, right=0.97, top=0.91, bottom=0.055)
 save(fig, "igpu-meteor-lake.png",
-     "Windows, Vulkan, -ngl 99, driver 32.0.101.9028, on AC. 2026-12-16, two sessions (pp2048 in the second).\n"
+     "Windows, Vulkan, -ngl 99, driver 32.0.101.9028, on AC. 2026-12-19, three sessions (pp2048 and Gemma-4 16k later).\n"
      "Run-to-run noise is 5-10%. Details: README-igpu.md")
 
 # ---------------- Lunar Lake ----------------
