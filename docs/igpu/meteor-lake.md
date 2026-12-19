@@ -734,6 +734,42 @@ per call, Gemma-4's head size 256 sliding layers 212 / 192 us, but its head size
 (68 MB f16 at 35 GB/s, 36 MB q8_0 at 9 GB/s): flash attention per token 15.2 / 24.6 ms. The q8_0 decode path is slow
 only for head size 512.
 
+Split over the keys and 6 query heads per KV head (`mtl-fa-splitk.ps1`, 726b8f5d9 with a probe). `flash_attn_lpg`
+gave few workgroups with few tokens (no split: 0.2-0.4x of the current path at 1 token). Now it splits the keys over
+workgroups when the queries give fewer than `GGML_VK_LPG_FA_SPLIT_WG` (128); each split writes its unnormalized
+output, max and sum, and upstream's `flash_attn_split_k_reduce` combines them. It also takes query-head ratios that
+do not divide 16: Ternary Bonsai and Qwen3.8 27B have 24 query / 4 KV heads, so 6 per KV head (12 of 16 lanes busy);
+they went to the generic shader before (prefill at depth 16384 about 420 GFLOPS against 1,960 for Qwen3.6).
+FLASH_ATTN_EXT per call at KV 16384, f16 (test-backend-ops perf, 2 alternating rounds), the release / with the split
+aiming at 128 workgroups, us:
+
+| shape (hs, KV heads x query heads) | 1 token | 2 | 4 | 8 | 16 | 512 |
+|---|---|---|---|---|---|---|
+| Qwen3-Coder 128, 4 x 8 | 749 / 555 | 1,347 / 591 | 2,553 / 821 | 3,361 / 1,588 | 3,582 / 3,078 | 101,529 / 104,506 |
+| Qwen3.6 256, 2 x 8 | 895 / 497 | 1,650 / 489 | 3,516 / 847 | 4,955 / 1,365 | 5,135 / 2,446 | 77,802 / 74,421 |
+| Gemma-4 sliding 256, 8 x 2 | 1,848 / 1,925 | 3,991 / 1,905 | 3,593 / 1,941 | 5,795 / 2,039 | 5,864 / 3,005 | 122,895 / 128,301 |
+| Gemma-4 global 512, 2 x 8 | 1,951 / 968 | 3,087 / 998 | 4,786 / 1,372 | 4,977 / 2,602 | 5,516 / 4,635 | 166,079 / 160,053 |
+| Bonsai / Qwen3.8 256, 4 x 6 | 1,695 / 955 | 3,324 / 982 | 6,380 / 1,409 | 14,328 / 2,416 | 23,544 / 4,956 | 447,967 / 186,276 |
+
+Aiming at 32, 64 or 128 workgroups is within 10%; 128 is a little ahead at 3-32 tokens. With 2 query heads per KV
+head one token keeps 2 of 16 lanes busy (0.96x), so that shape starts at 2 tokens. A q8_0 cache still goes through
+the f16 copy of the whole layer, which costs more than it saves at 1-2 tokens except for head size 512 (4,098 ->
+3,470 us at 1 token); from 3 tokens it wins for head size 128 and for 256 with 6 or 8 query heads (1.2-1.4x), with 2
+query heads only from 32. New defaults: f16 from 1 token (2 with 2 query heads), q8_0 from 1 (512), 3 (128, 256 with
+6 or more) or 32. llama-bench `-fa 1` at depth 16384, f16 cache, release / new:
+
+| model | tg | pp2 | pp4 | pp8 | pp512 |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 17.10 / 17.49 | 26.47 / 27.94 | 38.01 / 42.11 | 42.76 / 59.41 | |
+| Ternary Bonsai 2.5 27B Q2_0 | 5.22 / 5.47 | | 15.58 / 20.14 | | 25.37 / 33.52 |
+
+lavapipe, final code: 72 local cases (hs 128/256/512, 2 / 3 / 6 / 8 query heads per KV head, f16 and q8_0, 1-70
+tokens) and the stock FLASH_ATTN_EXT cases of head size 128 / 256 / 512 (f16 153 / 94 / 64, q8_0 25 / 36 / 22) pass,
+with the default split and with splits of 64 keys. A wrong sum in the split output fails 55 local cases with the
+split on and none without (a constant added to the max cancels in the reduce, so it is no test); a wrong broadcast
+lane fails the 57 at or above the new thresholds. A split whose keys are all masked (sliding window) ran the block
+loop zero times, and lavapipe crashed on that loop with its barriers; such a workgroup now runs one masked block.
+
 ## Flash attention per head size on Meteor Lake
 
 At depth 16384 the flash attention of Gemma-4 (head size 512 in its 5 global layers) and gpt-oss (head size 64) was
