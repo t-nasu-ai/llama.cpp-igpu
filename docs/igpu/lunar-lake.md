@@ -518,3 +518,9 @@ No nan (gpt-oss with its f32 down projection). The fork's runs are within 1-2 st
 changes; Qwen3.6 decode with MMVQ is 0.002 above the f16 mat-vec, as expected from the q8_1 activations, with the
 highest same top. Qwen3-Coder and gpt-oss use neither the QK split nor Gated DeltaNet, so their prefill runs are
 identical. Gemma 4 it is left out (see mtp-kld.md).
+
+Recheck at 626268b4b (the flash attention and MXFP4 changes since run only on Xe-LPG), same script and settings:
+Qwen3.6 CPU `-ub 256` 0.0111, prefill 0.0124 / 0.0127, decode 0.0139 / 0.0126 / 0.0124; Qwen3-Coder 0.0068, 0.0066
+/ same, 0.0070 / 0.0061 / 0.0060; gpt-oss 0, 0.0076 / same, 0.0045 / 0.0053 / 0.0051; Qwen3.8-27B 0, 0.0042 /
+0.0042, 0.0039 / 0.0036 / 0.0036. Within 1-2 standard errors of the runs above and of the runs without the fork's
+changes, no nan.
