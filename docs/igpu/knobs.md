@@ -34,9 +34,12 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
 - `GGML_VK_LPG_FA=0` / `=1`: prefill flash attention kernel for head size 128, 256 and 512 with f16 K/V or a q8_0 cache
   through an f16 copy (`flash_attn_lpg.comp`)
   off / on (default: on on Xe-LPG)
-- `GGML_VK_LPG_FA_MIN_N=<n>`: tokens from which `flash_attn_lpg` runs with an f16 cache (default: 8, head size 512: 4)
+- `GGML_VK_LPG_FA_MIN_N=<n>`: tokens from which `flash_attn_lpg` runs with an f16 cache (default: 1, with 2 query heads
+  per KV head: 2)
 - `GGML_VK_LPG_FA_Q8_MIN_N=<n>`: tokens from which a q8_0 cache goes through the f16 copy into `flash_attn_lpg`
-  (default: head size 128: 8, 256: 16 with 8 query heads per KV head or more, else 32, 512: 2)
+  (default: head size 512: 1, 128 and 256 with 6 or more query heads per KV head: 3, else 32)
+- `GGML_VK_LPG_FA_SPLIT_WG=<n>`: `flash_attn_lpg` splits the keys over workgroups until about n workgroups run (default:
+  128; 0: no split); `GGML_VK_LPG_FA_SPLIT_MIN=<n>`: keys per split at least (default: 1024)
 - `GGML_VK_MMQID_W8=0`: MoE IQ2_S / IQ3_S / MXFP4 prefill converted to int8 for the register matmul off (default: on where
   `GGML_VK_MMQID_REG` is on)
 - `GGML_VK_MMQID_W8_MB=<n>`: MB of converted weights per step; as many experts as fit are converted at a time

@@ -9,7 +9,10 @@
 // Xe-LPG prefill flash attention, head size HSZ (128 / 256 / 512), f16 K/V, mask, no sinks / softcap / ALiBi.
 // K and V are read from global memory by the lanes (16 bytes each, several keys x 8-dim chunks per load) and handed
 // to the other lanes with subgroupBroadcast; shared memory holds only Q (f16), P and the row max / sum, so several
-// workgroups fit on an Xe-core. A workgroup takes 16 queries (G heads of one KV head x 16 / G tokens), SPG subgroups.
+// workgroups fit on an Xe-core. A workgroup takes 16 / G tokens of the G query heads of one KV head (lanes past
+// 16 / G * G idle when G does not divide 16), SPG subgroups. With k_num > 1 the keys are split over k_num workgroups
+// (split_kv keys each, a multiple of BC): each writes its unnormalized output, max and sum for
+// flash_attn_split_k_reduce.
 // Per block of BC keys: subgroup s computes S for keys KPS*s.. (lane = query), the row maxima and sums of the
 // subgroups are combined through shared memory, P goes to shared memory, then subgroup s accumulates output dims
 // DPS*s.. over the block.
@@ -100,13 +103,17 @@ void main() {
 
     const uint G = p.neq2 / p.nek2;
     const uint TQ = 16 / G;
+    const uint NQ = TQ * G; // active lanes
     const uint kh = gl_WorkGroupID.y;
-    const uint b = gl_WorkGroupID.z;
+    const uint b = gl_WorkGroupID.z % p.ne3;
+    const uint si = gl_WorkGroupID.z / p.ne3; // split of the keys
     const uint tok0 = gl_WorkGroupID.x * TQ;
+    const uint kbeg = si * p.split_kv;
+    const uint kend = min(p.KV, kbeg + p.split_kv);
 
     const uint head = kh * G + lane % G;
     const uint tok = tok0 + lane / G;
-    const bool row_ok = tok < p.N;
+    const bool row_ok = lane < NQ && tok < p.N;
 
     const uint ik3 = b / (p.ne3 / p.nek3);
     const uint iv3 = b / (p.ne3 / p.nev3);
@@ -122,7 +129,7 @@ void main() {
         const uint qt = tok0 + qi / G;
         const uint qh = kh * G + qi % G;
         uvec4 u = uvec4(0);
-        if (qt < p.N) {
+        if (qi < NQ && qt < p.N) {
             const uint qb = qt * p.nb01 + (qh * p.nb02 + b * p.nb03) / 4 + dc * 8;
             u.x = packHalf2x16(vec2(data_q[qb + 0], data_q[qb + 1]) * p.scale);
             u.y = packHalf2x16(vec2(data_q[qb + 2], data_q[qb + 3]) * p.scale);
@@ -139,10 +146,10 @@ void main() {
     barrier();
     {
         uint kmin = 0xFFFFFFFFu, kmax = 0;
-        const uint nt = TQ;
-        for (uint i = tid; i < nt * p.KV; i += NT) {
-            const uint t = tok0 + i / p.KV;
-            const uint k = i % p.KV;
+        const uint nk = kend > kbeg ? kend - kbeg : 0;
+        for (uint i = tid; i < TQ * nk; i += NT) {
+            const uint t = tok0 + i / nk;
+            const uint k = kbeg + i % nk;
             if (t < p.N) {
                 const float m = float(data_m[((b % p.nem3) * p.nem2) * p.nem1 * p.KV + t * p.KV + k]);
                 if (!(isinf(m) && m < 0.0)) {
@@ -151,16 +158,19 @@ void main() {
                 }
             }
         }
-        if (p.nem2 > 1) {
-            kmin = 0;
-            kmax = p.KV;
+        if (p.nem2 > 1 && kend > kbeg) {
+            kmin = kbeg;
+            kmax = kend;
         }
         atomicMin(kmin_sh, kmin);
         atomicMax(kmax_sh, kmax);
     }
     barrier();
-    const uint jb0 = kmin_sh == 0xFFFFFFFFu ? 0 : kmin_sh / BC;
-    const uint jb1 = (kmax_sh + BC - 1) / BC;
+    // no visible key (a masked split): run one block with everything masked, a loop with barriers that no
+    // workgroup enters crashed lavapipe
+    const bool none = kmin_sh == 0xFFFFFFFFu;
+    const uint jb0 = none ? 0 : kmin_sh / BC;
+    const uint jb1 = none ? 1 : (kmax_sh + BC - 1) / BC;
 
     float mrow = NEG_BIG;
     float lrow = 0.0;
@@ -205,7 +215,7 @@ void main() {
         [[unroll]] for (uint jj = 0; jj < KPS; jj++) {
             const uint j = j0 + KPS * s + jj;
             float m = NEG_BIG;
-            if (row_ok && j < p.KV) {
+            if (row_ok && j < p.KV && !none) {
                 const float mv = float(data_m[m_base + tok * p.KV + j]);
                 m = (isinf(mv) && mv < 0.0) ? NEG_BIG : mv;
             }
@@ -254,7 +264,19 @@ void main() {
         barrier();
     }
 
-    if (row_ok) {
+    if (row_ok && p.k_num > 1) {
+        // partial for flash_attn_split_k_reduce: O [HS, ne1, k_num, ne2, ne3], then l, m [ne1, 2, k_num, ne2, ne3]
+        const uint part = si + p.k_num * (tok + p.ne2 * b);
+        const uint ob = (part * p.ne1 + head) * HS + DPS * s;
+        [[unroll]] for (uint d = 0; d < DPS; d++) {
+            data_o[ob + d] = o[d];
+        }
+        if (s == 0) {
+            const uint lb = HS * p.ne1 * p.ne2 * p.ne3 * p.k_num + p.ne1 * 2 * part + head;
+            data_o[lb] = lrow;
+            data_o[lb + p.ne1] = mrow;
+        }
+    } else if (row_ok) {
         const float inv = lrow > 0.0 ? 1.0 / lrow : 0.0;
         const uint ob = ((b * p.ne2 + tok) * p.ne1 + head) * HS + DPS * s;
         [[unroll]] for (uint d = 0; d < DPS; d++) {
