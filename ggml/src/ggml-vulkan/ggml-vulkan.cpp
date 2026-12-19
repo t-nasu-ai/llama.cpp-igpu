@@ -10589,13 +10589,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                              ((HSK == 128 && ctx->device->pipeline_fa_lpg) || (HSK == 256 && ctx->device->pipeline_fa_lpg256) ||
                               (HSK == 512 && ctx->device->pipeline_fa_lpg512)) &&
                              !kv_rows && mask && !sinks && ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
-                             nek2 > 0 && neq2 % nek2 == 0 && 16 % (neq2 / nek2) == 0;
-    // tokens from which a q8_0 cache goes through the f16 copy into flash_attn_lpg (GGML_VK_LPG_FA_Q8_MIN_N). Xe-LPG,
-    // KV 4096 and 16384 alike: head size 128 from 8, 256 from 16 (8 query heads per KV head) or 32 (2), 512 from 2;
-    // the q8_0 path below it is slow from 16 tokens on (hs 512 at 32 tokens 6.5x)
+                             nek2 > 0 && neq2 % nek2 == 0 && neq2 / nek2 <= 16;
+    // tokens from which a q8_0 cache goes through the f16 copy into flash_attn_lpg (GGML_VK_LPG_FA_Q8_MIN_N). Xe-LPG
+    // at KV 16384 with the split over the keys: head size 512 from 1 (1.18x), 128 and 256 with 6 or more query heads
+    // per KV head from 3 (1.2-1.4x; at 1-2 tokens the copy costs more), 256 with 2 from 32
     static const char * lpg_q8_env = getenv("GGML_VK_LPG_FA_Q8_MIN_N");
+    const uint32_t lpg_q8_g = nek2 > 0 ? (uint32_t)(neq2 / nek2) : 1;
     const uint32_t lpg_q8_min_n = lpg_q8_env ? (uint32_t) atoi(lpg_q8_env) :
-                                  HSK == 128 ? 8 : HSK == 256 ? (nek2 > 0 && neq2 / nek2 >= 8 ? 16 : 32) : 2;
+                                  HSK == 512 ? 1 : HSK == 128 || lpg_q8_g >= 6 ? 3 : 32;
     const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= (lpg_q8_cand ? lpg_q8_min_n : 64) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
@@ -10788,16 +10789,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                      HSK == 512 && HSV == 512 ? ctx->device->pipeline_fa_lpg512 : nullptr;
     const bool lpg_kv_f16 = k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !use_dequant_kv;
     const bool lpg_kv_q8 = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && use_dequant_kv && !kv_raw_strided;
-    // tokens from which flash_attn_lpg runs with an f16 cache (GGML_VK_LPG_FA_MIN_N). Xe-LPG: from 8 (1.4-2.6x at 8
-    // tokens, 0.73-0.93x at 4), head size 512 from 4 (1.25x); it has no split over the keys, so fewer tokens lose.
-    // A q8_0 cache uses the threshold of the f16 copy above.
+    // tokens from which flash_attn_lpg runs with an f16 cache (GGML_VK_LPG_FA_MIN_N). Xe-LPG at KV 16384 with the
+    // split over the keys: from 1 token (tg 1.35-2.0x, 2-8 tokens 1.8-5x), with 2 query heads per KV head from 2 (at 1
+    // token 2 of 16 lanes are busy: 0.92-0.96x). A q8_0 cache uses the threshold of the f16 copy above.
     static const char * lpg_min_env = getenv("GGML_VK_LPG_FA_MIN_N");
-    const uint32_t lpg_min_n = lpg_min_env ? (uint32_t) atoi(lpg_min_env) : HSK == 512 ? 4 : 8;
+    const uint32_t lpg_min_n = lpg_min_env ? (uint32_t) atoi(lpg_min_env) : nek2 > 0 && neq2 / nek2 <= 2 ? 2 : 1;
     const bool use_lpg_fa = lpg_pipeline && (lpg_kv_q8 || neq1 >= lpg_min_n) && !kv_rows && !use_sparse && (lpg_kv_f16 || lpg_kv_q8) &&
                             bias_bins == 0 && q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
                             mask && mask->type == GGML_TYPE_F16 &&
                             !sinks && max_bias == 0.0f && logit_softcap == 0.0f && nek2 == nev2 && lpg_g > 0 &&
-                            neq2 % nek2 == 0 && 16 % lpg_g == 0 && k_stride % 8 == 0 && v_stride % 8 == 0 &&
+                            neq2 % nek2 == 0 && lpg_g <= 16 && k_stride % 8 == 0 && v_stride % 8 == 0 &&
                             (nbk2_eff / 2) % 8 == 0 && (nbv2_eff / 2) % 8 == 0 && (nbk3_eff / 2) % 8 == 0 && (nbv3_eff / 2) % 8 == 0 &&
                             (lpg_kv_q8 ? v_scratch_offset % 16 == 0 :
                                          ggml_vk_tensor_buffer_offset(ctx, k) % 16 == 0 && ggml_vk_tensor_buffer_offset(ctx, v) % 16 == 0) &&
@@ -10961,6 +10962,24 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // of "align", so recompute split_k based on that.
         split_kv = ROUNDUP_POW2(std::max(1u, KV / split_k), alignment);
         split_k = CEIL_DIV(KV, split_kv);
+    }
+    if (use_lpg_fa) {
+        // flash_attn_lpg splits the keys when the queries give few workgroups (few tokens, long context), aiming at
+        // GGML_VK_LPG_FA_SPLIT_WG workgroups (default 128, 0: no split) with GGML_VK_LPG_FA_SPLIT_MIN keys per split at
+        // least (1024). Xe-LPG, KV 16384: aiming at 32 / 64 / 128 within 10% of each other, 128 a little ahead at 3-32 tokens
+        static const uint32_t lpg_split_wg = getenv("GGML_VK_LPG_FA_SPLIT_WG") ? (uint32_t) atoi(getenv("GGML_VK_LPG_FA_SPLIT_WG")) : 128;
+        static const uint32_t lpg_split_min = getenv("GGML_VK_LPG_FA_SPLIT_MIN") ? (uint32_t) atoi(getenv("GGML_VK_LPG_FA_SPLIT_MIN")) : 1024;
+        const uint32_t lpg_bc = HSK == 512 ? 128 : 64;
+        const uint32_t base_wgs = CEIL_DIV((uint32_t)neq1, 16 / lpg_g) * (uint32_t)nek2 * (uint32_t)neq3;
+        split_k = 1;
+        split_kv = KV;
+        if (lpg_split_wg > base_wgs) {
+            const uint32_t sk = std::min(CEIL_DIV(lpg_split_wg, base_wgs), std::max(1u, KV / std::max(1u, lpg_split_min)));
+            if (sk > 1) {
+                split_kv = CEIL_DIV(CEIL_DIV(KV, sk), lpg_bc) * lpg_bc;
+                split_k = CEIL_DIV(KV, split_kv);
+            }
+        }
     }
 
     if (xe_fa_opt) {
@@ -11179,9 +11198,26 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t tok_per_wg = 16 / lpg_g;
         vk_pipeline lp = lpg_pipeline;
         ggml_pipeline_request_descriptor_sets(ctx, lp, 1);
-        ggml_vk_dispatch_pipeline(ctx, subctx, lp,
-                                    {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf},
-                                    pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 });
+        if (split_k > 1) {
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
+            if (ctx->prealloc_split_k_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+            ggml_vk_dispatch_pipeline(ctx, subctx, lp,
+                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf},
+                                        pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 * split_k });
+            ggml_vk_sync_buffers(ctx, subctx);
+            const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, 0 };
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
+                                        {split_k_buf, sinks_buf, dst_buf},
+                                        pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
+            ctx->prealloc_split_k_need_sync = true;
+        } else {
+            ggml_vk_dispatch_pipeline(ctx, subctx, lp,
+                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf},
+                                        pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 });
+        }
     } else if (xe_fa_opt) {
         uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));
         // The Xe kernels take K/V strides in elements: of the scratch copy when K/V were converted or compacted
