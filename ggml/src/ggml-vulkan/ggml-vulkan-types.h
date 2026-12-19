@@ -923,6 +923,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_fa_lpg;
     vk_pipeline pipeline_fa_lpg256;
     vk_pipeline pipeline_fa_lpg512;
+    vk_pipeline pipeline_fa_lpg_q8, pipeline_fa_lpg256_q8, pipeline_fa_lpg512_q8;
     vk_pipeline pipeline_cvt_iq2_s_w8;
     vk_pipeline pipeline_cvt_iq3_s_w8;
     vk_pipeline pipeline_cvt_mxfp4_w8;

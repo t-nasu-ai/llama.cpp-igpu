@@ -1032,6 +1032,9 @@ void process_shaders() {
     string_to_spv("flash_attn_lpg", "flash_attn_lpg.comp", {});
     string_to_spv("flash_attn_lpg256", "flash_attn_lpg.comp", {{"HSZ", "256"}, {"SPG", "16"}});
     string_to_spv("flash_attn_lpg512", "flash_attn_lpg.comp", {{"HSZ", "512"}, {"SPG", "32"}, {"FA_BC", "128"}});
+    string_to_spv("flash_attn_lpg_q8", "flash_attn_lpg.comp", {{"KV_Q8", "1"}});
+    string_to_spv("flash_attn_lpg256_q8", "flash_attn_lpg.comp", {{"HSZ", "256"}, {"SPG", "16"}, {"KV_Q8", "1"}});
+    string_to_spv("flash_attn_lpg512_q8", "flash_attn_lpg.comp", {{"HSZ", "512"}, {"SPG", "32"}, {"FA_BC", "128"}, {"KV_Q8", "1"}});
     string_to_spv("cvt_iq2_s_w8", "cvt_iq_w8.comp", {{"DATA_A_IQ2_S", "1"}});
     string_to_spv("cvt_iq3_s_w8", "cvt_iq_w8.comp", {{"DATA_A_IQ3_S", "1"}});
     string_to_spv("cvt_mxfp4_w8", "cvt_mxfp4_w8.comp", {});

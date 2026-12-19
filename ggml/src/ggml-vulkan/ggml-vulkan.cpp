@@ -4508,6 +4508,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // head size 512: 32 subgroups (512 threads), blocks of 128 keys (S 4 keys, P.V 16 dims per subgroup); 16
         // subgroups spilled 3520 bytes, 32 with blocks of 64 keys was the same speed
         ggml_vk_create_pipeline(device, device->pipeline_fa_lpg512, "flash_attn_lpg512", flash_attn_lpg512_len, flash_attn_lpg512_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
+        // q8_0 K/V read directly, for few tokens
+        ggml_vk_create_pipeline(device, device->pipeline_fa_lpg_q8, "flash_attn_lpg_q8", flash_attn_lpg_q8_len, flash_attn_lpg_q8_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_lpg256_q8, "flash_attn_lpg256_q8", flash_attn_lpg256_q8_len, flash_attn_lpg256_q8_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_lpg512_q8, "flash_attn_lpg512_q8", flash_attn_lpg512_q8_len, flash_attn_lpg512_q8_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
     }
 
     for (uint32_t i = 0; i < p021_max_gqa_ratio; ++i) {
@@ -10590,13 +10594,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                               (HSK == 512 && ctx->device->pipeline_fa_lpg512)) &&
                              !kv_rows && mask && !sinks && ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
                              nek2 > 0 && neq2 % nek2 == 0 && neq2 / nek2 <= 16;
-    // tokens from which a q8_0 cache goes through the f16 copy into flash_attn_lpg (GGML_VK_LPG_FA_Q8_MIN_N). Xe-LPG
-    // at KV 16384 with the split over the keys: head size 512 from 1 (1.18x), 128 and 256 with 6 or more query heads
-    // per KV head from 3 (1.2-1.4x; at 1-2 tokens the copy costs more), 256 with 2 from 32
-    static const char * lpg_q8_env = getenv("GGML_VK_LPG_FA_Q8_MIN_N");
+    // a q8_0 cache: below GGML_VK_LPG_FA_Q8_COPY_N tokens flash_attn_lpg_q8 reads it directly, from there it goes
+    // through the f16 copy of the layer. Xe-LPG at KV 16384: direct 1.3-3.6x at 1-16 tokens (hs 512 at 1 token 4,185
+    // -> 1,178 us), the copy ahead from 32 (0.87-0.99x direct) and at 512 (0.69-0.83x); with 2 query heads per KV head
+    // direct still 1.42x at 32
+    static const char * lpg_q8_env = getenv("GGML_VK_LPG_FA_Q8_COPY_N");
     const uint32_t lpg_q8_g = nek2 > 0 ? (uint32_t)(neq2 / nek2) : 1;
-    const uint32_t lpg_q8_min_n = lpg_q8_env ? (uint32_t) atoi(lpg_q8_env) :
-                                  HSK == 512 ? 1 : HSK == 128 || lpg_q8_g >= 6 ? 3 : 32;
+    const uint32_t lpg_q8_min_n = lpg_q8_env ? (uint32_t) atoi(lpg_q8_env) : lpg_q8_g <= 2 ? 64 : 32;
     const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= (lpg_q8_cand ? lpg_q8_min_n : 64) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
@@ -10784,23 +10788,28 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Xe-LPG prefill kernel for head size 128 / 256 / 512 (flash_attn_lpg.comp): f16 K/V, or a q8_0 K/V cache through its f16
     // copy (use_dequant_kv, 64 tokens or more)
     const uint32_t lpg_g = nek2 > 0 ? (uint32_t)(neq2 / nek2) : 0;
-    const vk_pipeline lpg_pipeline = HSK == 128 && HSV == 128 ? ctx->device->pipeline_fa_lpg :
-                                     HSK == 256 && HSV == 256 ? ctx->device->pipeline_fa_lpg256 :
-                                     HSK == 512 && HSV == 512 ? ctx->device->pipeline_fa_lpg512 : nullptr;
     const bool lpg_kv_f16 = k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && !use_dequant_kv;
     const bool lpg_kv_q8 = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && use_dequant_kv && !kv_raw_strided;
+    // q8_0 read directly: strides in 16-bit words
+    const bool lpg_kv_q8d = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && !use_dequant_kv &&
+                            !compact_cell_major && nbk1 % 2 == 0 && nbv1 % 2 == 0 && nbk2 % 2 == 0 && nbv2 % 2 == 0 &&
+                            nbk3 % 2 == 0 && nbv3 % 2 == 0 && ggml_vk_tensor_buffer_offset(ctx, k) % 2 == 0 &&
+                            ggml_vk_tensor_buffer_offset(ctx, v) % 2 == 0;
+    const vk_pipeline lpg_pipeline = HSK == 128 && HSV == 128 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg_q8 : ctx->device->pipeline_fa_lpg) :
+                                     HSK == 256 && HSV == 256 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg256_q8 : ctx->device->pipeline_fa_lpg256) :
+                                     HSK == 512 && HSV == 512 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg512_q8 : ctx->device->pipeline_fa_lpg512) : nullptr;
     // tokens from which flash_attn_lpg runs with an f16 cache (GGML_VK_LPG_FA_MIN_N). Xe-LPG at KV 16384 with the
     // split over the keys: from 1 token (tg 1.35-2.0x, 2-8 tokens 1.8-5x), with 2 query heads per KV head from 2 (at 1
-    // token 2 of 16 lanes are busy: 0.92-0.96x). A q8_0 cache uses the threshold of the f16 copy above.
+    // token 2 of 16 lanes are busy: 0.92-0.96x). A q8_0 cache read directly uses the same; through the copy, the copy's.
     static const char * lpg_min_env = getenv("GGML_VK_LPG_FA_MIN_N");
     const uint32_t lpg_min_n = lpg_min_env ? (uint32_t) atoi(lpg_min_env) : nek2 > 0 && neq2 / nek2 <= 2 ? 2 : 1;
-    const bool use_lpg_fa = lpg_pipeline && (lpg_kv_q8 || neq1 >= lpg_min_n) && !kv_rows && !use_sparse && (lpg_kv_f16 || lpg_kv_q8) &&
+    const bool use_lpg_fa = lpg_pipeline && (lpg_kv_q8 || neq1 >= lpg_min_n) && !kv_rows && !use_sparse && (lpg_kv_f16 || lpg_kv_q8 || lpg_kv_q8d) &&
                             bias_bins == 0 && q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
                             mask && mask->type == GGML_TYPE_F16 &&
                             !sinks && max_bias == 0.0f && logit_softcap == 0.0f && nek2 == nev2 && lpg_g > 0 &&
-                            neq2 % nek2 == 0 && lpg_g <= 16 && k_stride % 8 == 0 && v_stride % 8 == 0 &&
-                            (nbk2_eff / 2) % 8 == 0 && (nbv2_eff / 2) % 8 == 0 && (nbk3_eff / 2) % 8 == 0 && (nbv3_eff / 2) % 8 == 0 &&
-                            (lpg_kv_q8 ? v_scratch_offset % 16 == 0 :
+                            neq2 % nek2 == 0 && lpg_g <= 16 && (lpg_kv_q8d || (k_stride % 8 == 0 && v_stride % 8 == 0 &&
+                            (nbk2_eff / 2) % 8 == 0 && (nbv2_eff / 2) % 8 == 0 && (nbk3_eff / 2) % 8 == 0 && (nbv3_eff / 2) % 8 == 0)) &&
+                            (lpg_kv_q8d ? true : lpg_kv_q8 ? v_scratch_offset % 16 == 0 :
                                          ggml_vk_tensor_buffer_offset(ctx, k) % 16 == 0 && ggml_vk_tensor_buffer_offset(ctx, v) % 16 == 0) &&
                             ggml_is_contiguous(dst);
     if (use_lpg_fa) {
@@ -11189,8 +11198,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (use_lpg_fa && !xe_fa_opt) {
         vk_flash_attn_push_constants pcl = pc;
         pcl.N = (uint32_t)neq1;
-        pcl.nb11 = k_stride;
-        pcl.nb21 = v_stride;
+        pcl.nb11 = lpg_kv_q8d ? (uint32_t)(nbk1 / 2) : k_stride;
+        pcl.nb21 = lpg_kv_q8d ? (uint32_t)(nbv1 / 2) : v_stride;
         pcl.nb12 = nbk2_eff;
         pcl.nb13 = nbk3_eff;
         pcl.nb22 = nbv2_eff;
