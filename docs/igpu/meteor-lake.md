@@ -282,6 +282,20 @@ Release check with `-ub 2048` (`mtl-kld-w8.ps1`, af75c79c4, 20 chunks, `-b 2048 
 
 The int8 path is as close to the CPU as MMQ (differences within 1-2 standard errors), no nan.
 
+Release check after the flash attention and MXFP4 work (`mtl-kld-release.ps1`, 626268b4b, base from the CPU with an
+f16 cache, 20 chunks; `-ub 8` / `-ub 16` / `-ub 1` runs 4 chunks). Fork off: `GGML_VK_MMQID_W8=0 GGML_VK_MMQ_REG=0
+GGML_VK_MMQID_REG=0 GGML_VK_LPG_FA=0`; for `-ub 1` the MXFP4 mat-vec with byte loads (`GGML_VK_MXFP4_MMVQ_WORD=0`).
+Mean KLD / same top:
+
+| model | CPU `-ub 256` | CPU q8_0 cache | `-ub 2048` fork / off | q8_0 cache `-ub 512` fork / off | `-ub 8` fork / off | q8_0 `-ub 16` fork | `-ub 1` fork / byte loads |
+|---|---|---|---|---|---|---|---|
+| gpt-oss-20b UD-Q4_K_XL | 0 / 100% | | 0.00712 / 95.9% - 0.00694 / 96.0% | | | | 0.00621 / 96.2% - 0.00571 / 96.3% |
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.01114 / 94.2% | 0.01123 / 93.6% | 0.01313 / 93.4% - 0.01332 / 93.3% | 0.01272 / 93.6% - 0.01273 / 93.7% | 0.01113 / 96.1% - 0.01109 / 95.0% | 0.01038 / 95.9% | |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.00676 / 95.1% | 0.00850 / 95.1% | 0.00726 / 95.2% - 0.00704 / 95.4% | 0.00749 / 95.4% - 0.00750 / 95.2% | 0.00544 / 96.2% - 0.00542 / 96.9% | 0.00523 / 97.1% | |
+
+Every fork run is within about one standard error of its run without the fork's paths, no nan. With a q8_0 cache the
+Vulkan runs are no further from the f16 CPU base than the CPU's own q8_0 run. Gemma 4 it is left out (mtp-kld.md).
+
 DP4a ceiling in a Vulkan shader (`dp4a-peak.ps1` with a test patch, not committed): a shader that runs independent
 DP4a accumulator chains in registers, dispatched with the op count of MUL_MAT 4096 x 512 x 14336. 4-32 chains per
 invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 required); with subgroup 32 it spills
