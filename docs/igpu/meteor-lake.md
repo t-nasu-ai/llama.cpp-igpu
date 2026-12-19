@@ -770,6 +770,21 @@ split on and none without (a constant added to the max cancels in the reduce, so
 lane fails the 57 at or above the new thresholds. A split whose keys are all masked (sliding window) ran the block
 loop zero times, and lavapipe crashed on that loop with its barriers; such a workgroup now runs one masked block.
 
+KLD after the split (`mtl-kld-splitk.ps1` on 63d64cd7d, base from the CPU with an f16 cache, -c 512, 10 chunks;
+`-ub 4` / `-ub 1` 4 chunks, 2 for Bonsai). Fork / `GGML_VK_LPG_FA=0` (the generic flash attention) / the fork with
+splits of 64 keys forced (`GGML_VK_LPG_FA_SPLIT_MIN=64`: at -c 512 the default 1024 never splits), mean KLD:
+
+| model | `-ub 512` fork / off | `-ub 4` fork / off / split | `-ub 1` fork / off / split |
+|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.01280 / 0.01351 | 0.01113 / 0.01121 / 0.01129 | 0.01113 / 0.01064 / 0.01129 |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.00685 / 0.00696 | 0.00544 / 0.00533 / 0.00506 | 0.00544 / 0.00555 / 0.00506 |
+| Ternary Bonsai 2.5 27B Q2_0 | 0.000161 / 0.000148 | 0.000112 / 0.000116 / 0.000112 | 0.000069 / 0.000070 / 0.000069 |
+
+(The `-ub 512` column ran on 726b8f5d9 with the probe patch, which already had 6 query heads per KV head; CPU `-ub
+256` noise floor 0.01092 / 0.00703 / 0.) All within one or two standard errors (Qwen3.6 about 0.0012, Qwen3-Coder
+0.0003, Bonsai 0.00001), no nan. `flash_attn_lpg` computes each query on its own, so the fork gives the same logits
+for `-ub 1` and `-ub 4` on the Qwen models.
+
 ## Flash attention per head size on Meteor Lake
 
 At depth 16384 the flash attention of Gemma-4 (head size 512 in its 5 global layers) and gpt-oss (head size 64) was
