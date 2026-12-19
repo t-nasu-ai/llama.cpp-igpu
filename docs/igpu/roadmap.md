@@ -35,10 +35,10 @@
   (see "Dense 27-31B models"), probably too few workgroups with 2 KV heads. Choosing the shape by KV heads x head size
   needs a second phase 2 pipeline chosen at dispatch; not planned unless a model loses more.
 - Meteor Lake: Q2_0 MMVQ not measured (fp16 path by default; `q2_0-probe.ps1` compares it with `GGML_VK_FORCE_MMVQ=1`).
-- Meteor Lake, flash attention: read a q8_0 cache directly in `flash_attn_lpg` instead of the f16 copy of the whole
-  layer. With few tokens the copy costs more than it saves (Gemma-4 sliding layers at 1 token 1,643 us on the old
-  path, 7,164 through the copy), and Gemma-4's head size 512 decode with q8_0 takes 3,470 us per call against 968
-  with f16 (tg -13% at 16k). The split over the keys is done (meteor-lake.md).
+- Meteor Lake, flash attention: the direct q8_0 read is slower than the f16 copy from 32 tokens (0.69-0.83x at 512),
+  since each 8-dim chunk takes 5 16-bit loads and 8 conversions; a q8_0 x int8 Q path (dot products on the quantized
+  values) could make it the prefill path too. The split over the keys and the direct read for few tokens are done
+  (meteor-lake.md).
 
 ## Not planned
 

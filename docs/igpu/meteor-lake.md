@@ -785,6 +785,37 @@ splits of 64 keys forced (`GGML_VK_LPG_FA_SPLIT_MIN=64`: at -c 512 the default 1
 0.0003, Bonsai 0.00001), no nan. `flash_attn_lpg` computes each query on its own, so the fork gives the same logits
 for `-ub 1` and `-ub 4` on the Qwen models.
 
+q8_0 cache read directly (`mtl-fa-q8d.ps1`, 53b250506 with a probe). `flash_attn_lpg_q8` reads each 8-dim chunk of K
+and V as the block scale and 4 16-bit words and converts them, instead of the f16 copy of the whole layer before the
+kernel. FLASH_ATTN_EXT per call at KV 16384 (test-backend-ops perf, 2 alternating rounds), q8_0 through the copy (or
+the generic path below its threshold) / direct, us; f16 for reference:
+
+| shape (hs, KV heads x query heads) | 1 token | 2 | 4 | 8 | 16 | 32 | 512 | f16 at 1 / 512 |
+|---|---|---|---|---|---|---|---|---|
+| Qwen3-Coder 128, 4 x 8 | 1,090 / 822 | 1,850 / 855 | 2,668 / 1,366 | 3,312 / 2,290 | 4,854 / 4,182 | 8,247 / 8,328 | 123,310 / 156,624 | 578 / 120,256 |
+| Qwen3.6 256, 2 x 8 | 1,068 / 718 | 1,449 / 729 | 2,478 / 1,151 | 2,929 / 1,816 | 4,404 / 3,553 | 7,036 / 7,345 | 84,598 / 119,256 | 489 / 89,343 |
+| Gemma-4 sliding 256, 8 x 2 | 1,670 / 1,700 | 3,147 / 2,375 | 3,163 / 2,341 | 4,762 / 2,478 | 9,127 / 3,969 | 12,570 / 8,878 | 136,322 / 163,383 | 1,932 / 132,213 |
+| Gemma-4 global 512, 2 x 8 | 4,185 / 1,178 | 4,254 / 1,229 | 3,826 / 2,003 | 4,927 / 3,554 | 7,268 / 6,538 | 12,964 / 14,904 | 167,731 / 221,503 | 1,059 / 167,965 |
+| Bonsai / Qwen3.8 256, 4 x 6 | 1,529 / 1,249 | 2,117 / 1,304 | 3,939 / 1,903 | 5,202 / 3,433 | 7,340 / 7,099 | 12,312 / 14,195 | 197,701 / 286,450 | 957 / 201,300 |
+
+Direct wins up to 16 tokens; from 32 (with 2 query heads per KV head after 32) the copy is ahead, and at 512 by
+1.2-1.45x: each chunk takes 5 16-bit loads and 8 conversions, so the kernel turns compute-bound. Direct is still
+slower than f16 at 1 token (0.70x hs 128 to 0.90x hs 512), not faster as half the bytes would suggest. New default:
+direct below 32 tokens (64 with 2 query heads per KV head), the copy from there (`GGML_VK_LPG_FA_Q8_COPY_N`).
+llama-bench `-fa 1` at depth 16384 (2 rounds of `-r 2`), f16 / q8_0 copy / q8_0 direct:
+
+| model | tg | pp4 | pp512 |
+|---|---|---|---|
+| Gemma-4 26B-A4B UD-IQ4_NL | 12.03 / 10.77 / 12.74 | 26.02 / 26.30 / 26.09 | 213.05 / 209.57 / 191.68 |
+| Qwen3.6-35B-A3B UD-IQ3_S | 16.90 / 17.36 / 17.18 | 43.06 / 38.13 / 33.81 | 223.83 / 209.84 / 179.54 |
+
+Gemma-4 tg with q8_0 is now faster than f16 (+5.9%). Qwen3.6 pp4 direct had one run at 22.6 with a 28.6 deviation
+(the other round 45.0 against 40.3 for the copy), so that cell is noise; pp512 direct is the probe with direct at 512
+tokens, which the default does not use. lavapipe: the local q8_0 cases (1-70 tokens) and the stock q8_0 cases of head
+size 128 / 256 / 512 pass with the default and with splits of 64 keys; swapping two words of K or reading the next
+block's scale for V fails every case that reads directly (35 with direct forced; 31 with the defaults, which leave
+1 token with 2 query heads per KV head to the generic path and 33 and 70 tokens to the copy).
+
 ## Flash attention per head size on Meteor Lake
 
 At depth 16384 the flash attention of Gemma-4 (head size 512 in its 5 global layers) and gpt-oss (head size 64) was
