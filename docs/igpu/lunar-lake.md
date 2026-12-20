@@ -476,6 +476,51 @@ head size 256 46.0 -> 42.4 ms, too small a part of its prefill to show in pp. `t
 (head size 256 / 512) passes 339/339 with the new and the old kernel; with the last slice of the partial scores
 left out, 93 cases fail.
 
+### Flash attention at 9-48 tokens and MXFP4 word loads (Lunar Lake)
+
+Two Meteor Lake changes checked on Lunar Lake (driver 32.0.101.9028, build 66f94f033 with a probe patch,
+`lunar-fa-mxfp4.ps1` and `lunar-defaults-check.ps1`, 2-3 alternating rounds).
+
+With a q8_0 cache, 9-63 tokens ran the generic shader: the Intel decode kernels stopped at 8 tokens and the f16 copy
+for the prefill kernel started at 64. The decode kernels read q8_0 directly and work for any number of tokens.
+FLASH_ATTN_EXT per call at KV 16384 (test-backend-ops perf), q8_0, us, generic shader / decode kernel / f16 copy and
+prefill kernel:
+
+| shape (head size, KV heads x query heads) | 9 tokens | 16 tokens | 32 tokens | 48 tokens |
+|---|---|---|---|---|
+| 128, 4 x 8 (Qwen3-Coder) | 12,707 / 1,877 / 3,670 | 12,563 / 2,928 / 3,658 | 14,328 / 5,769 / 3,712 | 25,086 / 8,604 / 3,977 |
+| 256, 2 x 8 (Qwen3.6) | 21,614 / 1,317 / 4,315 | 21,852 / 2,030 / 4,347 | 24,522 / 3,691 / 4,366 | 27,689 / 5,349 / 4,473 |
+| 256, 8 x 2 (Gemma-4 sliding) | 21,704 / 3,484 / 11,292 | 21,468 / 3,954 / 11,308 | 29,654 / 7,809 / 11,331 | 37,217 / 11,492 / 17,925 |
+| 512, 2 x 8 (Gemma-4 global) | 51,391 / 2,720 / 7,429 | 52,609 / 4,009 / 7,489 | 56,997 / 7,807 / 8,660 | 72,596 / 12,932 / 10,901 |
+| 256, 4 x 6 (Qwen3.8 27B) | 21,608 / 2,580 / 7,293 | 21,877 / 3,901 / 7,303 | 27,652 / 7,588 / 7,393 | 49,823 / 10,987 / 9,661 |
+
+Default now: q8_0 through the decode kernels up to 32 tokens (16 at head size 128, where the copy is ahead from 24),
+the f16 copy from there. With f16 K/V the decode kernels are faster than the prefill kernel only for head size 256
+with 8 query heads per KV head (9-16 tokens 2,632 -> 1,225-1,688 us at KV 16384, 563 -> 290-415 at KV 4096); for the
+other shapes they are 0.5-0.9x, so f16 keeps 8 tokens there. `GGML_VK_XE_FA_DECODE_MAX_N` sets the limit.
+
+MXFP4 MoE mat-vec with the Xe-LPG word loads and table-free decode (gpt-oss-20b, 32 experts, 4 used, 1 token): gate/up
+483 -> 368 us, down 251 -> 187 us (1.31-1.34x); now the default on Xe2 too.
+
+llama-bench `-fa 1`, new defaults against the old decode limit (`GGML_VK_XE_FA_DECODE_MAX_N=8`, which for q8_0 now
+means the copy from 9 tokens) or the byte loads, 2 rounds:
+
+| model | test | new | old |
+|---|---|---|---|
+| gpt-oss-20b UD-Q4_K_XL | tg128 (byte loads) | 37.79 | 32.81 (+15.2%) |
+| Gemma-4 26B-A4B UD-IQ4_NL | pp16 / pp32 at depth 16384, q8_0 | 44.24 / 65.81 | 38.41 / 61.82 |
+| Qwen3.6-35B-A3B UD-IQ3_S | pp16 / pp32 at depth 16384, q8_0 | 33.81 / 49.52 | 32.21 / 47.43 |
+| Qwen3.6-35B-A3B UD-IQ3_S | pp16 / pp32 at depth 16384, f16 | 34.09 / 48.40 | 32.27 / 48.52 |
+
+Against the release (generic shader from 9 tokens), q8_0 at depth 16384: Gemma-4 26B pp16 24.16 -> 43.38, pp32
+39.34 -> 64.28; Qwen3.6 pp16 23.71 -> 35.22, pp32 36.15 -> 48.21 (f16 cache 42.92 / 67.78 and 32.01 / 48.13).
+
+test-backend-ops on the Arc 140V: FLASH_ATTN_EXT 6147/6147 (also with the decode kernels forced up to 48 tokens),
+local cases at 8-48 tokens 84/84 with each setting, MUL_MAT_ID 1321/1321 (MXFP4 100/100). KLD against CPU logits
+(`-c 512`, 10 chunks, base `-ngl 0 --no-op-offload`), new / old: q8_0 at `-ub 16` Qwen3.6 0.01133 / 0.01172, Qwen3.8
+27B 0.00374 / 0.00375, Qwen3-Coder 0.00611 / 0.00624, gpt-oss 0.00676 / 0.00736; f16 at `-ub 16` Qwen3.6 0.01175 /
+0.01172 (CPU `-ub 256` 0.01022); gpt-oss `-ub 1` word / byte loads 0.00451 / 0.00453 (4 chunks).
+
 ## What the profiles say (Lunar Lake, tg)
 
 - Large dense mat-vecs (lm_head, big FFNs) reach about 100 GB/s of the ~136 GB/s theoretical bandwidth.
