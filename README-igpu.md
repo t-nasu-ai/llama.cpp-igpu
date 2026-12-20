@@ -96,37 +96,33 @@ measured with a q8_0 cache here; with f16 it is about 15% faster (see the KV cac
 
 ### Lunar Lake: upstream vs this fork
 
-`bench-compare.ps1`, 2026-12-04: Core Ultra 7 268V (Arc 140V), driver 32.0.101.9028, Dell Optimizer "Ultra
-Performance", on AC. Upstream ee46715 vs this fork ef44c32 (rebased onto ee46715), `llama-bench` defaults,
+`bench-compare.ps1`, 2026-12-20: Core Ultra 7 268V (Arc 140V), driver 32.0.101.9150, Windows power mode "best
+performance", on AC. Upstream e339c7d vs this fork 1489ffb95 (on upstream 4066b9d), `llama-bench` defaults,
 3 alternating rounds (2 at depth 16384), median t/s:
 
 | model | pp512 upstream | pp512 fork | tg128 upstream | tg128 fork |
 |---|---|---|---|---|
-| Qwen3.6-35B-A3B UD-IQ2_XXS | 667.2 | 670.5 (1.00x) | 30.7 | 36.2 (1.18x) |
-| Qwen3.6-35B-A3B UD-IQ3_S | 641.9 | 652.2 (1.02x) | 28.2 | 32.2 (1.14x) |
-| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 856.2 | 857.9 (1.00x) | 41.3 | 46.1 (1.12x) |
-| Gemma-4 26B-A4B UD-IQ4_NL | 801.8 | 820.9 (1.02x) | 21.8 | 24.5 (1.12x) |
-| gpt-oss-20b UD-Q4_K_XL | 974.9 | 983.3 (1.01x) | 31.3 | 32.8 (1.05x) |
-| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 175.3 | 486.0 (2.77x) | 21.5 | 27.1 (1.26x) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 670.0 | 679.5 (1.01x) | 31.0 | 36.4 (1.17x) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 652.2 | 657.8 (1.01x) | 28.1 | 32.2 (1.15x) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 851.7 | 851.0 (1.00x) | 41.0 | 46.0 (1.12x) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 814.4 | 818.9 (1.01x) | 22.0 | 25.1 (1.14x) |
+| gpt-oss-20b UD-Q4_K_XL | 970.0 | 965.0 (0.99x) | 31.6 | 37.8 (1.20x) |
+| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 167.3 | 461.3 (2.76x) | 19.7 | 27.2 (1.38x) |
 
-Against the run before (2026-12-02, upstream 441d045 vs fork 10dc17a): upstream tg128 of the IQ models went up,
-IQ2_XXS 27.0 -> 30.7 and IQ3_S 25.6 -> 28.2 (upstream #32915 reads the IQ grid tables from a storage buffer instead of
-a shared memory copy), and at depth 16384 19.2 -> 21.5. The fork's numbers stay within noise (tg128 36.4 / 33.3 /
-46.6 / 24.6 / 33.1 then, 36.2 / 32.2 / 46.1 / 24.5 / 32.8 now; depth 16384 pp512 460.5 -> 486.0, tg128 27.4 -> 27.1),
-so the fork's lead on IQ token generation shrinks from 1.35x / 1.30x to 1.18x / 1.14x.
+Against the table before (2026-12-04, upstream ee46715, driver 9028): gpt-oss-20b tg128 32.8 -> 37.8 (the MXFP4
+MoE mat-vec with word loads, now on Xe2 too); the other fork numbers stay within noise. One fork run of Gemma-4
+tg128 was slow (20.1; the others 25.1 / 25.2). At depth 16384 upstream's tg128 varied (21.4 / 17.9).
 
 On Lunar Lake prefill at short context runs on the same FP16 XMX matmuls as upstream; the fork's gains are token
-generation and long context with a quantized KV cache. Checked again on 2026-12-16 against the release before (igpu-b13105,
-7436c47): 1.00-1.06x on every test, gpt-oss pp512 0.98x (its f32 down projection, see the known issue below), so
-this table stands. A run against a newer upstream (e339c7d) the same day was 5-10% lower on both builds (machine
-state) and is not used. Note: the older tables in [lunar-lake.md](docs/igpu/lunar-lake.md) that name
+generation and long context with a quantized KV cache. gpt-oss pp512 is 0.99x (its f32 down projection, see the known issue below). Note: the older tables in [lunar-lake.md](docs/igpu/lunar-lake.md) that name
 "UD-IQ3_S" were measured with a file that was actually UD-IQ3_XXS.
 
 
 ## Latest results (December 2026)
 
-The Meteor Lake chart and table above are from 2026-12-16 and include every Meteor Lake row below; the Lunar Lake
-ones are from 2026-12-04 (re-checked 2026-12-16, no change). Changes since 2026-12-04:
+The Meteor Lake chart and table above are from 2026-12-19 (00b38e118): they do not include the two `flash_attn_lpg`
+rows below (split over the keys, q8_0 read directly), which change token generation and short batches. The Lunar
+Lake ones are from 2026-12-20 and include every Lunar Lake row. Changes since 2026-12-04:
 
 | GPU | Change | Result |
 |---|---|---|
