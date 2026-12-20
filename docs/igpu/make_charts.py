@@ -118,8 +118,8 @@ save(fig, "igpu-meteor-lake.png",
      "Run-to-run noise is 5-10%. Details: README-igpu.md")
 
 # ---------------- Lunar Lake ----------------
-# bench-compare.ps1, 2026-12-04: Core Ultra 7 268V, driver 32.0.101.9028,
-# upstream ee46715 vs fork ef44c32, 3 alternating rounds at depth 0 (2 at depth 16384), medians.
+# bench-compare.ps1, 2026-12-20: Core Ultra 7 268V, driver 32.0.101.9150,
+# upstream e339c7d vs fork 1489ffb95, 3 alternating rounds at depth 0 (2 at depth 16384), medians.
 LNL_MODELS = ["Qwen3.6-35B-A3B UD-IQ2_XXS", "Qwen3.6-35B-A3B UD-IQ3_S", "Qwen3-Coder-30B-A3B UD-Q2_K_XL",
               "Gemma-4 26B-A4B UD-IQ4_NL", "gpt-oss-20b UD-Q4_K_XL"]
 fig, axs = plt.subplots(3, 1, figsize=(8.2, 11.2), facecolor=SURFACE,
@@ -127,21 +127,21 @@ fig, axs = plt.subplots(3, 1, figsize=(8.2, 11.2), facecolor=SURFACE,
 panel(axs[0], "Prefill",
       "pp512, llama-bench defaults · 3 alternating rounds, median",
       LNL_MODELS,
-      [("upstream ee46715", BASE, [667.2, 641.9, 856.2, 801.8, 974.9]),
-       ("this fork ef44c32", FORK, [670.5, 652.2, 857.9, 820.9, 983.3])])
+      [("upstream e339c7d", BASE, [670.0, 652.2, 851.7, 814.4, 970.0]),
+       ("this fork 1489ffb", FORK, [679.5, 657.8, 851.0, 818.9, 965.0])])
 panel(axs[1], "Token generation",
       "tg128, llama-bench defaults · 3 alternating rounds, median",
       LNL_MODELS,
-      [("upstream ee46715", BASE, [30.7, 28.2, 41.3, 21.8, 31.3]),
-       ("this fork ef44c32", FORK, [36.2, 32.2, 46.1, 24.5, 32.8])])
+      [("upstream e339c7d", BASE, [31.0, 28.1, 41.0, 22.0, 31.6]),
+       ("this fork 1489ffb", FORK, [36.4, 32.2, 46.0, 25.1, 37.8])])
 panel(axs[2], "Long context: 16k tokens in the KV cache",
       "Qwen3.6-35B-A3B UD-IQ3_S, -d 16384 -fa 1 -ctk q8_0 -ctv q8_0 · 2 alternating rounds",
       ["pp512", "tg128"],
-      [("upstream ee46715", BASE, [175.3, 21.5]),
-       ("this fork ef44c32", FORK, [486.0, 27.1])])
+      [("upstream e339c7d", BASE, [167.3, 19.7]),
+       ("this fork 1489ffb", FORK, [461.3, 27.2])])
 fig.suptitle("Lunar Lake (Core Ultra 7 268V, Arc 140V) · llama.cpp-igpu", x=0.01, ha="left",
              fontsize=14, fontweight="bold", y=0.985)
 fig.subplots_adjust(left=0.34, right=0.97, top=0.885, bottom=0.075)
 save(fig, "igpu-lunar-lake.png",
-     "Windows, Vulkan, -ngl 99, driver 32.0.101.9028, Dell Optimizer Ultra Performance, on AC. One session (2026-12-04).\n"
+     "Windows, Vulkan, -ngl 99, driver 32.0.101.9150, power mode best performance, on AC. One session (2026-12-20).\n"
      "Run-to-run noise is 5-10%. Details: README-igpu.md")
