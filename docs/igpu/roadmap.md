@@ -7,6 +7,10 @@
 - IQ2_S / IQ3_S expert mat-vecs: issue the next grid index load before the current grid lookup, to break the chain
   of dependent loads (the largest part of the decode cost in the grid probe in [lunar-lake.md](lunar-lake.md)). Upper bound about 1.5% of tg on Lunar Lake
   (IQ2_S gate/up 50 us per call at 4 rows, about 44 us with no decode at all).
+- Lunar Lake MoE prefill: the weight decode is 6-7 tenths of MUL_MAT_ID at pp512 (up to +40-52% pp512 without it);
+  tiles, grid layouts and wider loads did not help (see "MoE prefill matmul: the weight decode" in
+  [lunar-lake.md](lunar-lake.md)). Left: load the next K block into registers before the multiply (at most about
+  +19% pp512 for Qwen3.6), or split the Gated DeltaNet calls so that `-ub 2048` pays off. Paused.
 - Token generation: the small ops cost 2.5-4 us each (see "Token generation: host time and small ops"). Fusing the
   Gated DeltaNet gate ops (SCALE, SIGMOID, SOFTPLUS_MUL; about 150 calls per token in Qwen3.6) would save about
   0.5 ms per token (1-2%). Not started.
