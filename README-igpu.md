@@ -91,8 +91,15 @@ fork's result was checked against CPU logits (meteor-lake.md). Against the table
 igpu-b13141-3c79734): the depth 16384 prefill went from 2.66x to 4.53x (flash_attn_lpg with the f16 copy of the
 q8_0 cache), gpt-oss tg128 from 1.00x to 1.30x (MXFP4 mat-vec) and pp2048 from 1.15x to 1.29x (MXFP4 int8
 conversion), Gemma-4 pp2048 from 3.54x to 4.67x (head size 256 / 512 flash attention). Gemma-4 tg at depth 16384 is
-measured with a q8_0 cache here; with f16 it is about 15% faster (see the KV cache note above). Meteor Lake runs vary
+measured with a q8_0 cache here (before the direct q8_0 read; see the KV cache note above). Meteor Lake runs vary
 5-20% with heat; the ratios hold better than the absolute numbers.
+
+Re-checked on 2026-12-21 at a4f94741b (after the `flash_attn_lpg` split over the keys and the direct q8_0 read), two
+sessions against the same upstream ee46715: pp512 4.38-4.41x / 4.74-4.75x / 13.5-13.9x / 4.11-4.20x / 1.17-1.25x,
+tg128 1.14-1.17x / 1.28x / 1.62-1.70x / 1.08-1.10x / 1.25-1.26x in the order of the table, Qwen3.6 at depth 16384
+pp512 3.95-4.26x and tg128 1.13-1.19x. Both builds stay within noise of the table, so it stands: the two changes act
+on batches of 2-31 tokens, which llama-bench defaults do not run, and on Gemma-4's q8_0 token generation (+18%, not in
+this run); for Qwen3.6 tg at depth the direct read is within noise of the copy.
 
 ### Lunar Lake: upstream vs this fork
 
@@ -114,8 +121,9 @@ MoE mat-vec with word loads, now on Xe2 too); the other fork numbers stay within
 tg128 was slow (20.1; the others 25.1 / 25.2). At depth 16384 upstream's tg128 varied (21.4 / 17.9).
 
 On Lunar Lake prefill at short context runs on the same FP16 XMX matmuls as upstream; the fork's gains are token
-generation and long context with a quantized KV cache. gpt-oss pp512 is 0.99x (its f32 down projection, see the known issue below). Note: the older tables in [lunar-lake.md](docs/igpu/lunar-lake.md) that name
-"UD-IQ3_S" were measured with a file that was actually UD-IQ3_XXS.
+generation and long context with a quantized KV cache. gpt-oss pp512 is 0.99x (its f32 down projection, see the
+known issue below). Note: the older tables in [lunar-lake.md](docs/igpu/lunar-lake.md) that name "UD-IQ3_S" were
+measured with a file that was actually UD-IQ3_XXS.
 
 
 ## Latest results (December 2026)
@@ -237,9 +245,9 @@ at 9-15 TOPS dense; the upstream int8 XMX shader gives wrong results or is slowe
   prefills about as fast as f16 (it goes through a per-layer f16 copy into the new kernel), e.g. pp512 at depth 16384
   f16 / q8_0: Qwen3-Coder 89.9 / 93.1 t/s (q8_0 before 28.4), Gemma-4 231 / 219 (before 80). Token generation on
   Meteor Lake at depth 16384: Qwen3.6 f16 17.7 / q8_0 17.8 t/s, Gemma-4 was 13.1 / 11.4 (-13%: the q8_0 decode
-  of its head size 512 layers took twice the time of f16, which reading q8_0 directly in the kernel fixed: Gemma-4 tg at depth 16384
-  f16 12.03 / q8_0 12.74). f16 is still slightly faster on Lunar Lake; with few
-  attention layers (Qwen3.6: 10 of 40) the f16 cache is small, e.g. about 670 MB at 32k context.
+  of its head size 512 layers took twice the time of f16), which reading q8_0 directly in the kernel fixed: Gemma-4
+  f16 12.03 / q8_0 12.74. f16 is still slightly faster on Lunar Lake; with few attention layers (Qwen3.6: 10 of 40)
+  the f16 cache is small, e.g. about 670 MB at 32k context.
 - Ternary Bonsai 2.5 27B (Q2_0): use the `-mtp` file with `--spec-type draft-mtp --spec-draft-n-min 0
   --spec-draft-n-max 7 --spec-draft-p-min 0.6` and Prism's sampling, `--temp 1.0 --top-k 20 --top-p 0.95`, plus
   `--presence-penalty 1.0`. Lunar Lake 21.9 t/s against 11.7 without MTP (see "Ternary Q2_0 on Lunar Lake").
