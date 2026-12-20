@@ -16,7 +16,7 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
 - `GGML_VK_MMVQ_SG`: subgroup size for the MMVQ pipelines (Intel), e.g. `16`
 - `GGML_VK_MMVQ_DEBUG=1`: log once per shape whether a mat-vec took the MMVQ path and why
 - `GGML_VK_MXFP4_MMVQ_WORD=0`: MXFP4 MoE mat-vec with single-byte loads and the shared table, the shader before (default:
-  word loads and table-free decode on Xe-LPG iGPUs with the Windows driver)
+  word loads and table-free decode on Xe-LPG iGPUs with the Windows driver and on Xe2); `=1` the word loads on any GPU
 - `GGML_VK_XE1_MMVQ_LEGACY=1`: upstream MMVQ selection on Xe-LPG iGPUs with the Windows driver (fp16 for every type,
   also no large workgroup for MXFP4 MoE and dense Q8_0 / Q6_K)
 
@@ -65,6 +65,9 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
 - `GGML_VK_SUBGROUP_OVERRIDE="matmul=16,!iq3_s_q8_1=8"`: subgroup size by pipeline name substring; `!` also replaces a
   size the backend already pins. Check results with `test-backend-ops` under the same setting.
 - `GGML_VK_XE_FA_NO_Q8_DECODE=1`: token generation with a q8_0 KV cache does not use the Intel flash attention decode kernels (old behavior)
+- `GGML_VK_XE_FA_DECODE_MAX_N=N`: the Intel flash attention decode kernels run up to N tokens (default 8; q8_0 cache 32,
+  16 at head size 128; f16 16 at head size 256 with 8+ query heads per KV head). A q8_0 cache goes through the f16 copy
+  from N + 1 tokens (before: 64)
 - `GGML_VK_XE1_FA_DECODE_WG128=1`: Xe-LPG, token generation keeps 128 threads per workgroup in the generic flash attention shader (old behavior)
 - `GGML_VK_XE1_FA_DEFAULT_TILE=1`: Xe-LPG, the generic flash attention shader keeps the default prefill tiles (head size 256 and 512, old behavior)
 - `GGML_VK_XE1_FA_DECODE_RS4=1`: Xe-LPG, token generation with head size 512 keeps row split 4 (old behavior)
