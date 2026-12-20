@@ -55,6 +55,45 @@ the driver has no bf16 cooperative matrix (VK_KHR_shader_bfloat16) and no VK_EXT
 The MoE prefill tile (`mul_mm.comp`, coopmat) was checked too: the default (large, 128 columns) is the fastest for
 Qwen3.6 IQ3_S, Gemma-4 IQ4_NL and gpt-oss-20b; forcing 32 or 64 columns is 20-70% slower.
 
+### MoE prefill matmul: the weight decode (tried, not changed)
+
+Driver 32.0.101.9150, build e0bc4bb8d with probe patches (`lunar-moe-prefill.ps1`, `lunar-moe-iq.ps1`, not
+committed). On Intel the MoE matmul (MUL_MAT_ID, f16 XMX) uses its own large tile: 512 threads, 128 x 128, BK 32,
+subgroup 32; the activations are converted to f16 first. At pp512 an expert gets about 16 tokens (Qwen3.6, 256
+experts, 8 used), so most of the 128 columns are empty and each tile decodes its 128 weight rows for few columns.
+A probe that stores a constant instead of loading and decoding the weights, and one that skips the multiply
+(results wrong, only the times count), perf logger, ms per graph, `-ub` = p:
+
+| model | tokens | MUL_MAT_ID | without the decode | without the multiply | graph |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 512 | 376.5 (IQ2_S 251, IQ3_S 119) | 103.7 (IQ2_S 56, IQ3_S 45) | 249.1 | 775 |
+| Qwen3.6-35B-A3B UD-IQ3_S | 1024 | 514.5 | 225.5 | 373.6 | 1,383 |
+| Gemma-4 26B-A4B UD-IQ4_NL | 512 | 361.0 (IQ3_S 219, IQ4_NL 142) | 146.0 | 233.8 | 667 |
+| Gemma-4 26B-A4B UD-IQ4_NL | 1024 | 514.4 | 350.6 | 415.7 | 1,130 |
+| gpt-oss-20b UD-Q4_K_XL | 512 | 363.8 | 225.0 | 242.3 | 526 |
+| gpt-oss-20b UD-Q4_K_XL | 1024 | 594.2 | 420.8 | 415.3 | 931 |
+
+Without the decode pp512 would be +40-52% (llama-bench: Qwen3.6 666 -> 1,016, Gemma-4 811 -> 1,175, gpt-oss 939 ->
+1,316), pp1024 +11-28%. The decode and the multiply barely overlap (their savings add up to more than the total).
+Nothing tried gets any of it. llama-bench pp512 / pp1024 against the default:
+
+| change | Qwen3.6 | Gemma-4 26B | gpt-oss-20b |
+|---|---|---|---|
+| tile BK 64 (loaders of the 32-value block types fixed for BK > 32) | -10.7% / -8.4% | -17.4% / -13.8% | -23.2% / -21.3% |
+| tile 256 threads, pp512 only: BK 32 / BK 64 | -25.0% / -30.8% | -25.8% / -35.4% | -23.3% / -47.4% |
+| tile 512 threads at subgroup 16 | -8.7% / -6.5% | -11.6% / -9.3% | -30.6% / -22.1% |
+| IQ2_S / IQ3_S grid packed in shared memory (8 -> 2 KB, 2 -> 1 KB) | +0.2% / -0.5% | -3.6% / -1.4% | - |
+| IQ2_S / IQ3_S grid read from the storage buffer | -3.4% / -2.7% | -2.9% / -1.4% | - |
+| 2x the values per thread, shared bytes read once (IQ2_S 16, IQ3_S 8) | -33.9% / -25.6% | -7.2% / -4.4% | - |
+| the same with the grid from the buffer | -23.1% / -14.6% | -8.5% / -5.2% | - |
+
+1024 threads gave wrong results (56 of 1319 MUL_MAT_ID tests fail); every other variant passes 1319/1319, and a
+deliberately wrong second half in the wider loads fails 18. So the decode is not bound by shared memory or by the
+number of load instructions but by the latency of its chain (load, grid lookup, convert, store), which more
+threads hide and fewer threads or more work per thread expose. Left: loading the next K block into registers
+before the multiply (estimated at most about +19% pp512 for Qwen3.6 from the table above), or more tokens per
+call (`-ub 2048`, which needs the Gated DeltaNet calls split; they get slower above 1024 tokens).
+
 Prefill with a q8_0 KV cache (`-ctk q8_0 -ctv q8_0`), Qwen3.6-35B-A3B UD-IQ3_S, pp512 at 16k context (`-d 16384 -ub 1024`):
 f16 cache 472, q8_0 before 167, q8_0 now 445 t/s. One flash attention call (head size 256, 2 KV heads x 8, KV 16384,
 512 queries, `test-backend-ops perf`): f16 24.0 ms, q8_0 before 237-298 ms, now 25.5 ms (the f16 conversion).
