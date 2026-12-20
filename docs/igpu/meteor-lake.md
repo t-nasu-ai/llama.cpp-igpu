@@ -816,6 +816,19 @@ size 128 / 256 / 512 pass with the default and with splits of 64 keys; swapping 
 block's scale for V fails every case that reads directly (35 with direct forced; 31 with the defaults, which leave
 1 token with 2 query heads per KV head to the generic path and 33 and 70 tokens to the copy).
 
+KLD of the direct read (`mtl-kld-q8d.ps1`, a4f94741b, driver 32.0.101.9028): base from the CPU (`-ngl 0
+--no-op-offload`, f16 cache, 10 chunks), `-c 512 -fa 1`, every Vulkan run with a q8_0 cache (4 chunks, Bonsai 2),
+mean KLD direct / through the copy / `GGML_VK_LPG_FA=0`:
+
+| model | `-ub 1` | `-ub 4` | `-ub 16` | CPU `-ub 256` (f16) |
+|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.00893 / 0.01024 / 0.00953 | 0.00893 / 0.01024 / 0.00883 | 0.00910 / 0.00913 / 0.00889 | 0.01012 |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.00561 / 0.00560 / 0.00573 | 0.00561 / 0.00560 / 0.00565 | 0.00569 / 0.00531 / 0.00580 | 0.00625 |
+| Ternary-Bonsai-2.5-27B Q2_0 | 0.000082 / 0.000084 / 0.000086 | 0.000158 / 0.000165 / 0.000178 | 0.000151 / 0.000140 / 0.000153 | 0.0 |
+
+All within noise; splits of 64 keys (`GGML_VK_LPG_FA_SPLIT_MIN=64`) at `-ub 1` / `-ub 4`: 0.00913 (Qwen3.6), 0.00598
+(Qwen3-Coder), 0.000085 / 0.000141 (Bonsai). Same top token 96-100% everywhere.
+
 ## Flash attention per head size on Meteor Lake
 
 At depth 16384 the flash attention of Gemma-4 (head size 512 in its 5 global layers) and gpt-oss (head size 64) was
