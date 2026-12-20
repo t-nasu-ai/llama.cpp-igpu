@@ -4250,10 +4250,13 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q5_1], "mul_mat_vec_id_q5_1_q8_1_f32", mmvq_lanes(GGML_TYPE_Q5_1, true, wg_size_subgroup_int, reduc) ? mul_mat_vec_id_q5_1_q8_1_f32_subgroup_split_len : arr_dmmv_id_q5_1_q8_1_f32_len[reduc], mmvq_lanes(GGML_TYPE_Q5_1, true, wg_size_subgroup_int, reduc) ? mul_mat_vec_id_q5_1_q8_1_f32_subgroup_split_data : arr_dmmv_id_q5_1_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mmvq_id_rows(GGML_TYPE_Q5_1, rm_id(1*rm_stdq_int)), 1, 1}, {wg_size_subgroup_int, mmvq_id_rows(GGML_TYPE_Q5_1, rm_id(1*rm_stdq_int)), 1, mmvq_lanes(GGML_TYPE_Q5_1, true, wg_size_subgroup_int, reduc)}, 1, true, use_subgroups, subgroup_size_int);
             ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_Q8_0], "mul_mat_vec_id_q8_0_q8_1_f32", mmvq_lanes(GGML_TYPE_Q8_0, true, wg_size_subgroup_int, reduc) ? mul_mat_vec_id_q8_0_q8_1_f32_subgroup_split_len : arr_dmmv_id_q8_0_q8_1_f32_len[reduc], mmvq_lanes(GGML_TYPE_Q8_0, true, wg_size_subgroup_int, reduc) ? mul_mat_vec_id_q8_0_q8_1_f32_subgroup_split_data : arr_dmmv_id_q8_0_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mmvq_id_rows(GGML_TYPE_Q8_0, rm_id(1*rm_stdq_int)), 1, 1}, {wg_size_subgroup_int, mmvq_id_rows(GGML_TYPE_Q8_0, rm_id(1*rm_stdq_int)), 1, mmvq_lanes(GGML_TYPE_Q8_0, true, wg_size_subgroup_int, reduc)}, 1, true, use_subgroups, subgroup_size_int);
 
-            // Xe-LPG: one block per lane with word loads and the codes decoded without a table; gpt-oss-20b tg128
-            // 21.80 -> 26.41 t/s, MoE mat-vec 48 -> 59 GB/s (GGML_VK_MXFP4_MMVQ_WORD=0: the byte loads)
-            static const bool mxfp4_word_off = getenv("GGML_VK_MXFP4_MMVQ_WORD") && atoi(getenv("GGML_VK_MXFP4_MMVQ_WORD")) == 0;
-            if (!mxfp4_word_off && ggml_vk_xe1_mmvq_large_wg(device, GGML_TYPE_MXFP4, true)) {
+            // Xe-LPG and Xe2: one block per lane with word loads and the codes decoded without a table; gpt-oss-20b
+            // tg128 21.80 -> 26.41 t/s (Xe-LPG, MoE mat-vec 48 -> 59 GB/s), 31.54 -> 36.02 t/s (Xe2, MoE mat-vec
+            // 1.31-1.34x). GGML_VK_MXFP4_MMVQ_WORD=0: the byte loads, =1: the word loads on any GPU
+            static const char * mxfp4_word_env = getenv("GGML_VK_MXFP4_MMVQ_WORD");
+            const bool mxfp4_word = mxfp4_word_env ? atoi(mxfp4_word_env) != 0 :
+                                    ggml_vk_xe1_mmvq_large_wg(device, GGML_TYPE_MXFP4, true) || device->architecture == INTEL_XE2;
+            if (mxfp4_word) {
                 const size_t len = reduc == 0 ? mul_mat_vec_id_mxfp4_q8_1_f32_word_len : reduc == 1 ? mul_mat_vec_id_mxfp4_q8_1_f32_word_subgroup_len : mul_mat_vec_id_mxfp4_q8_1_f32_word_subgroup_no_shmem_len;
                 const void * data = reduc == 0 ? (const void *) mul_mat_vec_id_mxfp4_q8_1_f32_word_data : reduc == 1 ? (const void *) mul_mat_vec_id_mxfp4_q8_1_f32_word_subgroup_data : (const void *) mul_mat_vec_id_mxfp4_q8_1_f32_word_subgroup_no_shmem_data;
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_MXFP4], "mul_mat_vec_id_mxfp4_q8_1_f32_word", len, data, "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mmvq_id_rows(GGML_TYPE_MXFP4, rm_id(2*rm_stdq_int)), 1, 1}, {wg_size_subgroup_int, mmvq_id_rows(GGML_TYPE_MXFP4, rm_id(2*rm_stdq_int)), 1, 0}, 1, true, use_subgroups, subgroup_size_int);
@@ -10601,7 +10604,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     static const char * lpg_q8_env = getenv("GGML_VK_LPG_FA_Q8_COPY_N");
     const uint32_t lpg_q8_g = nek2 > 0 ? (uint32_t)(neq2 / nek2) : 1;
     const uint32_t lpg_q8_min_n = lpg_q8_env ? (uint32_t) atoi(lpg_q8_env) : lpg_q8_g <= 2 ? 64 : 32;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= (lpg_q8_cand ? lpg_q8_min_n : 64) &&
+    // Xe decode kernels (Lunar Lake): up to 8 tokens; a q8_0 cache read directly up to 32 (16 at head size 128), the
+    // f16 copy and the prefill kernel from there; f16 up to 16 at head size 256 with 8+ query heads per KV head. Xe2
+    // at KV 16384 within these limits: q8_0 3.6-18.9x (before the generic shader), f16 1.55-2.15x (Qwen3.6 shape);
+    // slower for the other f16 shapes and for q8_0 at head size 128 from 24 tokens. GGML_VK_XE_FA_DECODE_MAX_N sets it
+    static const char * xe_dec_env = getenv("GGML_VK_XE_FA_DECODE_MAX_N");
+    const bool xe_dec_q8 = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0;
+    const bool xe_dec_f16 = k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && HSK == 256 && nek2 > 0 && neq2 / nek2 >= 8;
+    const int64_t xe_dec_max_n = xe_dec_env ? atoi(xe_dec_env) : !xe_fa_supported_platform ? 8 :
+                                 xe_dec_q8 ? (HSK <= 128 ? 16 : 32) : xe_dec_f16 ? 16 : 8;
+    const uint32_t q8_copy_n = xe_fa_supported_platform && xe_dec_q8 ? (uint32_t) xe_dec_max_n + 1 : 64;
+    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= (lpg_q8_cand ? lpg_q8_min_n : q8_copy_n) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
                                 k_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -10838,7 +10851,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Token generation: the Xe decode kernels read a q8_0 K/V cache directly (dequantized on load).
     // GGML_VK_XE_FA_NO_Q8_DECODE=1 sends it to the generic shader again.
     static const bool xe_fa_no_q8_decode = getenv("GGML_VK_XE_FA_NO_Q8_DECODE") != nullptr;
-    const bool xe_fa_prefill_shape = neq1 > 8 || (nev2 > 0 && neq2 / nev2 > 64);
+    const bool xe_fa_prefill_shape = neq1 > xe_dec_max_n || (nev2 > 0 && neq2 / nev2 > 64);
     const bool xe_fa_q8_0_decode = !xe_fa_no_q8_decode && !xe_fa_prefill_shape && !use_dequant_kv && !kv_rows &&
                                    k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && neq0 % 32 == 0 && nev0 % 32 == 0 &&
                                    ggml_vk_tensor_buffer_offset(ctx, k) % 16 == 0 && ggml_vk_tensor_buffer_offset(ctx, v) % 16 == 0;
