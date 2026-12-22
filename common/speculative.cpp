@@ -3357,7 +3357,7 @@ common_speculative_init_result::common_speculative_init_result(
     cparams.n_rs_seq  = 0;
     cparams.ctx_other = ctx_tgt;
 
-    // ids for --spec-draft-vocab, only read while the draft context is created
+    // ids for --spec-draft-vocab, set on the draft context once it is created
     std::vector<llama_token> vocab_ids;
     if (!params.speculative.draft.vocab_file.empty()) {
         std::string err;
@@ -3365,8 +3365,6 @@ common_speculative_init_result::common_speculative_init_result(
             LOG_ERR("%s: --spec-draft-vocab '%s': %s\n", __func__, params.speculative.draft.vocab_file.c_str(), err.c_str());
             return;
         }
-        cparams.vocab_subset   = vocab_ids.data();
-        cparams.n_vocab_subset = vocab_ids.size();
     }
 
     std::string model_path;
@@ -3401,6 +3399,10 @@ common_speculative_init_result::common_speculative_init_result(
         }
 
         pimpl->context.reset(ctx_dft);
+    }
+
+    if (pimpl->context && !vocab_ids.empty()) {
+        llama_set_vocab_subset(pimpl->context.get(), vocab_ids.data(), vocab_ids.size());
     }
 }
 
