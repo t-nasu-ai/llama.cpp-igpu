@@ -374,7 +374,7 @@ KV cache type at depth 12288 (t/s, median of 2 alternating rounds):
 |---|---|---|
 | q8_0 (Intel decode kernel reads q8_0) | 91.2 | 3.52 |
 | f16 | 76.6 | 3.38 |
-| q8_0, `GGML_VK_XE_FA_NO_Q8_DECODE=1` (generic decode shader) | - | 2.97 |
+| q8_0, `GGML_VK_XE_FA_NO_Q8_DECODE=1` (generic decode shader; knob gone since the rebase onto 6f5774124) | - | 2.97 |
 
 q8_0 stays the best choice for both.
 
@@ -559,6 +559,29 @@ local cases at 8-48 tokens 84/84 with each setting, MUL_MAT_ID 1321/1321 (MXFP4 
 (`-c 512`, 10 chunks, base `-ngl 0 --no-op-offload`), new / old: q8_0 at `-ub 16` Qwen3.6 0.01133 / 0.01172, Qwen3.8
 27B 0.00374 / 0.00375, Qwen3-Coder 0.00611 / 0.00624, gpt-oss 0.00676 / 0.00736; f16 at `-ub 16` Qwen3.6 0.01175 /
 0.01172 (CPU `-ub 256` 0.01022); gpt-oss `-ub 1` word / byte loads 0.00451 / 0.00453 (4 chunks).
+
+### Rebase onto 6f5774124: upstream's q8_0 decode kernel
+
+Upstream #30641 reads a q8_0 / q4_0 cache in the Intel flash attention decode kernels; the fork's own version was
+dropped in the rebase. The fork's limits for 9-32 tokens (`GGML_VK_XE_FA_DECODE_MAX_N`) stay. Depth 16384, `-fa 1
+-ub 16`, q8_0 cache, median of 4 alternating rounds, release e577a2d45 (old) vs rebased 4a71efd40 (new), driver
+9150:
+
+| Model | pp1 | pp2 | pp4 | pp8 | pp16 |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S, old | 24.50 | 42.40 | 70.31 | 90.00 | 34.40 |
+| Qwen3.6-35B-A3B UD-IQ3_S, new | 24.36 (0.99x) | 40.03 (0.94x) | 66.27 (0.94x) | 86.08 (0.96x) | 33.42 (0.97x) |
+| Gemma-4 26B-A4B UD-IQ4_NL, old | 19.00 | 32.28 | 49.12 | 67.75 | 42.37 |
+| Gemma-4 26B-A4B UD-IQ4_NL, new | 19.00 (1.00x) | 31.73 (0.98x) | 48.21 (0.98x) | 64.54 (0.95x) | 41.36 (0.98x) |
+
+An f16 cache is unchanged (0.99-1.02x). FLASH_ATTN_EXT per call at pp4 (perf logger): Qwen3.6 (head size 256, KV
+16640) 732-741 -> 1,061-1,080 us, Gemma-4 global layers (head size 512) 1,694-1,737 -> 2,164 us, Gemma-4 sliding
+layers unchanged (157 us).
+
+Tried and not kept: the fork's q8_0 loader (16-bit words, one `bitfieldExtract` per value) and its V prefetch
+(next V tile in registers during the multiply) on upstream's kernel: 0.94-0.97x of old as well, pp1 0.93x, sliding
+layers 157 -> 187 us. The remaining difference is the V staging: the fork stored the dequantized V tile as TM x TK
+tiles (stride TM), upstream stores rows of Bc. Kept upstream's kernel.
 
 ## What the profiles say (Lunar Lake, tg)
 
