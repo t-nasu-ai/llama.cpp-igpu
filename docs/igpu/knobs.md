@@ -64,7 +64,6 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
   fit in one block. The log at exit prints the peak use (`-lv 4`; llama-bench hides it).
 - `GGML_VK_SUBGROUP_OVERRIDE="matmul=16,!iq3_s_q8_1=8"`: subgroup size by pipeline name substring; `!` also replaces a
   size the backend already pins. Check results with `test-backend-ops` under the same setting.
-- `GGML_VK_XE_FA_NO_Q8_DECODE=1`: token generation with a q8_0 KV cache does not use the Intel flash attention decode kernels (old behavior)
 - `GGML_VK_XE_FA_DECODE_MAX_N=N`: the Intel flash attention decode kernels run up to N tokens (default 8; q8_0 cache 32,
   16 at head size 128; f16 16 at head size 256 with 8+ query heads per KV head). A q8_0 cache goes through the f16 copy
   from N + 1 tokens (before: 64)

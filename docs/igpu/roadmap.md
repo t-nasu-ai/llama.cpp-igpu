@@ -33,6 +33,14 @@
   row per workgroup, where the row step is not used). `bench-compare.ps1`, fork before (530fdd3) vs after (c64773d),
   3 alternating rounds: Lunar Lake 0.99-1.02x for all models (Qwen3-Coder UD-Q2_K_XL tg128 45.4 -> 45.8), Meteor
   Lake 0.94-1.05x with the usual heat noise (Qwen3-Coder tg128 31.5 -> 31.7).
+- After the rebase onto upstream 6f5774124 (2026-12-21, just before the runtime shader compile #33639): upstream
+  #31764 (IQ4_NL MMQ) and #30641 (Xe2 decode kernels reading q8_0 / q4_0) replace the fork's versions; the fork's
+  IQ1 / IQ2 / IQ3 MMQ lines sit in upstream's MMQ pipeline code, its GQA fold for Xe-LPG in upstream's `gqa_group`,
+  its mask skip in upstream's phase 2. The MUL_MAT_ID mat-vec path rejects an ids view at an unaligned offset (an
+  assert in upstream's code at this base, lifted later by #34679). `test-backend-ops` passes on lavapipe (subsets),
+  Lunar Lake and Meteor Lake (MUL_MAT 2958, MUL_MAT_ID 1510, FLASH_ATTN_EXT 6135, GATED_DELTA_NET 98). llama-bench
+  old vs new: Lunar Lake within 3% except a q8_0 cache at 2-16 tokens at depth 16384 (0.94-0.98x, upstream's decode
+  kernel; see lunar-lake.md); Meteor Lake (135H, driver 9150) pp512 / tg128 1.00-1.05x.
 - Meteor Lake: IQ2_XS / IQ3_XXS MMVQ not measured (off by default there, `GGML_VK_FORCE_MMVQ=1`). IQ2_XXS is on:
   Qwen3.6-35B-A3B UD-IQ2_XXS tg128 18.55 (fp16 for IQ2_XXS) vs 19.70 t/s (MMVQ forced), 4 alternating rounds, f32e39e.
 - Lunar Lake: the phase 2 shape of the flash attention decode costs Qwen3.6-35B-A3B about 0.8% at depth 12288
