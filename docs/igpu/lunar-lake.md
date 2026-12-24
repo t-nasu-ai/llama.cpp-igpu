@@ -560,6 +560,35 @@ local cases at 8-48 tokens 84/84 with each setting, MUL_MAT_ID 1321/1321 (MXFP4 
 27B 0.00374 / 0.00375, Qwen3-Coder 0.00611 / 0.00624, gpt-oss 0.00676 / 0.00736; f16 at `-ub 16` Qwen3.6 0.01175 /
 0.01172 (CPU `-ub 256` 0.01022); gpt-oss `-ub 1` word / byte loads 0.00451 / 0.00453 (4 chunks).
 
+### Against upstream's latest (2026-12-24)
+
+`lunar-vs-upstream.ps1`, upstream d5805a3 (build 13683) vs the fork cfb9a9d20, and the same fork build with its Xe2
+changes off (`fork-xe2off`: `GGML_VK_XE2_MMVQ_LEGACY=1 GGML_VK_XE2_FA_PH2_OLD_SHAPE=1
+GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT=1 GGML_VK_XE_FA_DECODE_MAX_N=8 GGML_VK_GDN_TB=1 GGML_VK_GDN_COPY_V=-1`; the
+MXFP4 word loads, the gpt-oss f32 accumulator, the IQ MMVQ shaders, the Gated DeltaNet variant and the mask skip have
+no Xe2-only knob and stay on). 3 rounds (2 at depth 16384), the order of the three swapped every round, median t/s:
+
+| Model | Test | upstream | fork | fork-xe2off | fork / upstream | fork / xe2off | xe2off / upstream |
+|---|---|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ2_XXS | pp512 | 667.5 | 664.5 | 636.0 | 1.00x | 1.04x | 0.95x |
+| | tg128 | 31.5 | 35.3 | 30.1 | 1.12x | 1.17x | 0.96x |
+| Qwen3.6-35B-A3B UD-IQ3_S | pp512 | 644.9 | 657.1 | 627.9 | 1.02x | 1.05x | 0.97x |
+| | tg128 | 29.5 | 32.2 | 28.6 | 1.09x | 1.12x | 0.97x |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | pp512 | 850.4 | 844.1 | 849.4 | 0.99x | 0.99x | 1.00x |
+| | tg128 | 41.2 | 46.7 | 40.3 | 1.14x | 1.16x | 0.98x |
+| Gemma-4 26B-A4B UD-IQ4_NL | pp512 | 792.4 | 825.7 | 823.6 | 1.04x | 1.00x | 1.04x |
+| | tg128 | 22.1 | 25.1 | 22.2 | 1.14x | 1.13x | 1.00x |
+| gpt-oss-20b UD-Q4_K_XL | pp512 | 985.0 | 970.9 | 969.5 | 0.99x | 1.00x | 0.98x |
+| | tg128 | 30.5 | 37.9 | 31.3 | 1.24x | 1.21x | 1.03x |
+| Qwen3.6 UD-IQ3_S, d16384, q8_0 cache | pp512 | 475.0 | 465.9 | 443.9 | 0.98x | 1.05x | 0.93x |
+| | tg128 | 26.1 | 27.0 | 25.0 | 1.03x | 1.08x | 0.96x |
+
+The token generation lead over upstream is the fork's Xe2 work (at depth 0 mostly the MMVQ selection and shapes, the
+only one of the six knobs on that path). In prefill the Xe2 changes give 4-5% on Qwen3.6 (Gated DeltaNet) and 5% at
+depth 16384, where upstream is still 2% ahead (its Intel prefill kernel for a quantized cache, #34246, and later
+changes); the six knobs were turned off together, so which of them still matters against upstream is open. Upstream's
+Xe2 int8 coopmat matmul (#35560) does not change pp512 here.
+
 ### Rebase onto 6f5774124: upstream's q8_0 decode kernel
 
 Upstream #30641 reads a q8_0 / q4_0 cache in the Intel flash attention decode kernels; the fork's own version was
