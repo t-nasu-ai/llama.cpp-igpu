@@ -296,6 +296,17 @@ Mean KLD / same top:
 Every fork run is within about one standard error of its run without the fork's paths, no nan. With a q8_0 cache the
 Vulkan runs are no further from the f16 CPU base than the CPU's own q8_0 run. Gemma 4 it is left out (mtp-kld.md).
 
+After the rebase onto 6f5774124 (`mtl-kld-rebase.ps1`, 4afebe3c1, driver 32.0.101.9150, the same runs). Mean KLD:
+
+| model | CPU `-ub 256` / q8_0 | `-ub 2048` fork / off | q8_0 `-ub 512` fork / off | `-ub 8` fork / off | q8_0 `-ub 16` | `-ub 1` fork / byte loads |
+|---|---|---|---|---|---|---|
+| gpt-oss-20b UD-Q4_K_XL | 0 / - | 0.00571 / 0.00639 | | | | 0.00780 / 0.00904 |
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.01139 / 0.01139 | 0.01295 / 0.01205 | 0.01257 / 0.01219 | 0.01084 / 0.01111 | 0.01194 | |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.00717 / 0.00815 | 0.00710 / 0.00661 | 0.00714 / 0.00716 | 0.00657 / 0.00633 | 0.00692 | |
+
+Within 1-2 standard errors of the runs without the fork's paths, no nan. The gpt-oss rows with the head size 64
+kernel are in the section on it.
+
 DP4a ceiling in a Vulkan shader (`dp4a-peak.ps1` with a test patch, not committed): a shader that runs independent
 DP4a accumulator chains in registers, dispatched with the op count of MUL_MAT 4096 x 512 x 14336. 4-32 chains per
 invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 required); with subgroup 32 it spills
