@@ -1,5 +1,18 @@
 # llama.cpp for integrated GPUs (Vulkan)
 
+> [!NOTE]
+> **Upstreaming welcome.** Feel free to take anything here and submit it to
+> [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). No need to ask me.
+>
+> Most of this code was written with an AI assistant (Claude); I chose the
+> targets and measured everything on real hardware. That is why it lives in a
+> fork. Before you open a PR, please read upstream's
+> [AGENTS.md](https://github.com/ggml-org/llama.cpp/blob/master/AGENTS.md):
+> you need to understand and be able to defend the change yourself, write the
+> PR text yourself, and disclose the AI involvement.
+>
+> A link back is appreciated but not required.
+
 A fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) tuned for **integrated GPUs**:
 Intel Meteor Lake (Arc Xe-LPG, no matrix cores) for prefill and Lunar Lake (Arc 140V, Xe2) for token generation,
 with a focus on **low-bit quants (Q2-Q4, IQ\*)** that people actually run on laptops: MoE models at 2-4 bits per weight.
