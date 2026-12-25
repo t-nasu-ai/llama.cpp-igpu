@@ -4,9 +4,9 @@
 > **Upstreaming welcome.** Feel free to take anything here and submit it to
 > [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp). No need to ask me.
 >
-> Most of this code was written with an AI assistant (Claude); I chose the
-> targets and measured everything on real hardware. That is why it lives in a
-> fork. Before you open a PR, please read upstream's
+> All of this code was written with an AI assistant (Claude); I chose the
+> targets, measured everything on real hardware, and decided what to keep.
+> That is why it lives in a fork. Before you open a PR, please read upstream's
 > [AGENTS.md](https://github.com/ggml-org/llama.cpp/blob/master/AGENTS.md):
 > you need to understand and be able to defend the change yourself, write the
 > PR text yourself, and disclose the AI involvement.
