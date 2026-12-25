@@ -2099,7 +2099,7 @@ static bool ggml_vk_mmq_reg_enabled(const vk_device& device) {
     return device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE1 && device->uma;
 }
 
-// Prefill flash attention for head size 128 / 256 / 512 with f16 K / V (flash_attn_lpg.comp): K / V handed between lanes
+// Prefill flash attention for head size 64 / 128 / 256 / 512 with f16 K / V (flash_attn_lpg.comp): K / V handed between lanes
 // with subgroupBroadcast, little shared memory. Xe-LPG: on, Qwen3-Coder-30B-A3B pp2048 -ub 2048 FLASH_ATTN_EXT
 // 2.06 -> 0.90 s, Gemma-4 26B-A4B head size 256 layers 1.34 -> 0.49 s, head size 512 layers 0.68 -> 0.19 s.
 // GGML_VK_LPG_FA=0/1 turns it off/on.
@@ -4637,6 +4637,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_fa_lpg_q8, "flash_attn_lpg_q8", flash_attn_lpg_q8_len, flash_attn_lpg_q8_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
         ggml_vk_create_pipeline(device, device->pipeline_fa_lpg256_q8, "flash_attn_lpg256_q8", flash_attn_lpg256_q8_len, flash_attn_lpg256_q8_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
         ggml_vk_create_pipeline(device, device->pipeline_fa_lpg512_q8, "flash_attn_lpg512_q8", flash_attn_lpg512_q8_len, flash_attn_lpg512_q8_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
+        // head size 64 (gpt-oss): 8 subgroups like 128
+        ggml_vk_create_pipeline(device, device->pipeline_fa_lpg64, "flash_attn_lpg64", flash_attn_lpg64_len, flash_attn_lpg64_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_lpg64_q8, "flash_attn_lpg64_q8", flash_attn_lpg64_q8_len, flash_attn_lpg64_q8_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
     }
 
     for (uint32_t i = 0; i < p021_max_gqa_ratio; ++i) {
@@ -10775,9 +10778,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
     // a q8_0 cache for the Xe-LPG prefill kernel (flash_attn_lpg.comp) goes through the f16 copy
     const bool lpg_q8_cand = k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && HSK == HSV &&
-                             ((HSK == 128 && ctx->device->pipeline_fa_lpg) || (HSK == 256 && ctx->device->pipeline_fa_lpg256) ||
-                              (HSK == 512 && ctx->device->pipeline_fa_lpg512)) &&
-                             !kv_rows && mask && !sinks && ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
+                             ((HSK == 64 && ctx->device->pipeline_fa_lpg64) || (HSK == 128 && ctx->device->pipeline_fa_lpg) ||
+                              (HSK == 256 && ctx->device->pipeline_fa_lpg256) || (HSK == 512 && ctx->device->pipeline_fa_lpg512)) &&
+                             !kv_rows && mask && ggml_get_op_params_f32(dst, 1) == 0.0f && ggml_get_op_params_f32(dst, 2) == 0.0f &&
                              nek2 > 0 && neq2 % nek2 == 0 && neq2 / nek2 <= 16;
     // a q8_0 cache: below GGML_VK_LPG_FA_Q8_COPY_N tokens flash_attn_lpg_q8 reads it directly, from there it goes
     // through the f16 copy of the layer. Xe-LPG at KV 16384: direct 1.3-3.6x at 1-16 tokens (hs 512 at 1 token 4,185
@@ -10984,7 +10987,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                             !compact_cell_major && nbk1 % 2 == 0 && nbv1 % 2 == 0 && nbk2 % 2 == 0 && nbv2 % 2 == 0 &&
                             nbk3 % 2 == 0 && nbv3 % 2 == 0 && ggml_vk_tensor_buffer_offset(ctx, k) % 2 == 0 &&
                             ggml_vk_tensor_buffer_offset(ctx, v) % 2 == 0;
-    const vk_pipeline lpg_pipeline = HSK == 128 && HSV == 128 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg_q8 : ctx->device->pipeline_fa_lpg) :
+    const vk_pipeline lpg_pipeline = HSK == 64 && HSV == 64 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg64_q8 : ctx->device->pipeline_fa_lpg64) :
+                                     HSK == 128 && HSV == 128 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg_q8 : ctx->device->pipeline_fa_lpg) :
                                      HSK == 256 && HSV == 256 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg256_q8 : ctx->device->pipeline_fa_lpg256) :
                                      HSK == 512 && HSV == 512 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg512_q8 : ctx->device->pipeline_fa_lpg512) : nullptr;
     // tokens from which flash_attn_lpg runs with an f16 cache (GGML_VK_LPG_FA_MIN_N). Xe-LPG at KV 16384 with the
@@ -10995,7 +10999,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool use_lpg_fa = lpg_pipeline && (lpg_kv_q8 || neq1 >= lpg_min_n) && !kv_rows && !use_sparse && (lpg_kv_f16 || lpg_kv_q8 || lpg_kv_q8d) &&
                             bias_bins == 0 && q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
                             mask && mask->type == GGML_TYPE_F16 &&
-                            !sinks && max_bias == 0.0f && logit_softcap == 0.0f && nek2 == nev2 && lpg_g > 0 &&
+                            (!sinks || sinks->type == GGML_TYPE_F32) && max_bias == 0.0f && logit_softcap == 0.0f && nek2 == nev2 && lpg_g > 0 &&
                             neq2 % nek2 == 0 && lpg_g <= 16 && (lpg_kv_q8d || (k_stride % 8 == 0 && v_stride % 8 == 0 &&
                             (nbk2_eff / 2) % 8 == 0 && (nbv2_eff / 2) % 8 == 0 && (nbk3_eff / 2) % 8 == 0 && (nbv3_eff / 2) % 8 == 0)) &&
                             (lpg_kv_q8d ? true : lpg_kv_q8 ? v_scratch_offset % 16 == 0 :
@@ -11402,7 +11406,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                         {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf},
                                         pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 * split_k });
             ggml_vk_sync_buffers(ctx, subctx);
-            const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, 0 };
+            // the reduce adds the sinks
+            const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, sinks != nullptr };
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
                                         {split_k_buf, sinks_buf, dst_buf},
                                         pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });

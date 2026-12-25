@@ -7,7 +7,7 @@
 #extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
-// Xe-LPG prefill flash attention, head size HSZ (128 / 256 / 512), f16 K/V, mask, no sinks / softcap / ALiBi.
+// Xe-LPG prefill flash attention, head size HSZ (64 / 128 / 256 / 512), f16 K/V, mask, sinks, no softcap / ALiBi.
 // K and V are read from global memory by the lanes (16 bytes each, several keys x 8-dim chunks per load) and handed
 // to the other lanes with subgroupBroadcast; shared memory holds only Q (f16), P and the row max / sum, so several
 // workgroups fit on an Xe-core. A workgroup takes 16 / G tokens of the G query heads of one KV head (lanes past
@@ -39,6 +39,7 @@ layout (binding = 1) readonly buffer K {uvec4 data_k4[];};
 layout (binding = 2) readonly buffer V {uvec4 data_v4[];};
 #endif
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
+layout (binding = 4) readonly buffer S {float data_s[];};
 layout (binding = 5) writeonly buffer O {float data_o[];};
 
 layout (push_constant) uniform parameter {
@@ -88,6 +89,7 @@ const uint DPS = HS / SPG;     // output dims per subgroup in P.V
 const uint PCH = DPS / 8;      // 8-dim chunks of V per subgroup
 const uint PK = 16 / PCH;      // keys per V load (lane: key lane % PK, chunk lane / PK)
 const float NEG_BIG = -3.0e38;
+const uint SINK_BIT = 1u << 24;
 
 shared uvec4 qsh[HS8][16];  // [8 dims][query], f16, scaled
 shared float psh[BC][16];   // [key][query]
@@ -320,6 +322,19 @@ void main() {
             data_o[lb + p.ne1] = mrow;
         }
     } else if (row_ok) {
+        // the sink adds exp(sink) to the row sum (with a split the reduce does it)
+        if ((p.mask_n_head_log2 & SINK_BIT) != 0) {
+            const float sink = data_s[head];
+            if (sink > mrow) {
+                const float ms = exp(mrow - sink);
+                lrow = lrow * ms + 1.0;
+                [[unroll]] for (uint d = 0; d < DPS; d++) {
+                    o[d] *= ms;
+                }
+            } else {
+                lrow += exp(sink - mrow);
+            }
+        }
         const float inv = lrow > 0.0 ? 1.0 / lrow : 0.0;
         const uint ob = ((b * p.ne2 + tok) * p.ne1 + head) * HS + DPS * s;
         [[unroll]] for (uint d = 0; d < DPS; d++) {
