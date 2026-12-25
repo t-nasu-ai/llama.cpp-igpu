@@ -829,6 +829,37 @@ mean KLD direct / through the copy / `GGML_VK_LPG_FA=0`:
 All within noise; splits of 64 keys (`GGML_VK_LPG_FA_SPLIT_MIN=64`) at `-ub 1` / `-ub 4`: 0.00913 (Qwen3.6), 0.00598
 (Qwen3-Coder), 0.000085 / 0.000141 (Bonsai). Same top token 96-100% everywhere.
 
+## Prefill flash attention for head size 64 with sinks (gpt-oss)
+
+gpt-oss (head size 64, 8 query heads per KV head, attention sinks, a sliding window of 128 in half the layers) ran
+upstream's generic shader: `flash_attn_lpg.comp` had only head size 128 / 256 / 512 and no sinks. It now has head size
+64 (8 subgroups like 128; `flash_attn_lpg64`, and `flash_attn_lpg64_q8` reading a q8_0 cache directly below 32 tokens)
+and the sinks: without a split the kernel adds exp(sink) to the row sum (rescaling the output when the sink is the
+larger), with a split upstream's split-K reduce does it (its sinks flag was 0 for the lpg path). The sliding window
+layers read only the keys inside the window, as before for the other head sizes. lavapipe: FLASH_ATTN_EXT head size
+64 / 128 / 256 / 512 with and without sinks, f16 and q8_0, 226 / 294 / 131 / 84, the same with splits of 64 keys; a
+wrong sink sum fails the 64 sinks cases only, the reduce without the sinks flag fails the 64 split cases.
+
+`mtl-fa-gptoss.ps1`, 4afebe3c1 + the change, driver 32.0.101.9150, gpt-oss-20b UD-Q4_K_XL, early pool 4096 MB, `-fa
+1`, 3 alternating rounds, median t/s, `GGML_VK_LPG_FA=0` (generic) / on (gpt-oss has only head size 64, so the knob
+turns off exactly the new path). test-backend-ops FLASH_ATTN_EXT 6135/6135, with splits of 64 keys 2066/2066.
+
+| test | f16 generic | f16 lpg | q8_0 generic | q8_0 lpg |
+|---|---|---|---|---|
+| pp512 | 351.2 | 363.4 (1.03x) | 332.6 | 354.4 (1.07x) |
+| tg128 | 25.8 | 24.6 (0.95x) | 23.9 | 25.0 (1.05x) |
+| pp512 @ d16384 | 103.5 | 197.5 (1.91x) | 113.6 | 196.5 (1.73x) |
+| pp4 @ d16384 | 26.4 | 32.7 (1.24x) | 29.8 | 33.8 (1.13x) |
+| tg32 @ d16384 | 13.2 | 18.3 (1.39x) | 17.8 | 19.9 (1.11x) |
+
+tg128 at depth 0 is noise (f16 runs 23.3-26.4 / 21.8-26.2). `-fa 0` at depth 16384: pp512 78.5, tg32 15.5. Perf
+logger, q8_0 cache, depth 16384, FLASH_ATTN_EXT per call in the 12 global layers (sliding layers): pp512 248,329 ->
+107,902 us (4,561 -> 1,345), pp4 3,694 -> 2,026 us (132 -> 81), 1 token 1,499 -> 1,077 us (80 -> 74).
+
+KLD against the CPU (`mtl-kld-rebase.ps1`, 20 chunks at `-ub 512`, 4 at `-ub 4`), mean KLD lpg on / off: f16
+0.00570 / 0.00571, q8_0 0.00666 / 0.00882, q8_0 `-ub 4` 0.00734 / 0.00815, `-ub 4` with splits of 64 keys 0.00391 /
+0.00350 (CPU `-ub 256` 0.0, CPU q8_0 0.00770 on Lunar Lake). Same top 95.2-96.5% everywhere.
+
 ## Flash attention per head size on Meteor Lake
 
 At depth 16384 the flash attention of Gemma-4 (head size 512 in its 5 global layers) and gpt-oss (head size 64) was
