@@ -660,3 +660,17 @@ Qwen3.6 CPU `-ub 256` 0.0111, prefill 0.0124 / 0.0127, decode 0.0139 / 0.0126 / 
 / same, 0.0070 / 0.0061 / 0.0060; gpt-oss 0, 0.0076 / same, 0.0045 / 0.0053 / 0.0051; Qwen3.8-27B 0, 0.0042 /
 0.0042, 0.0039 / 0.0036 / 0.0036. Within 1-2 standard errors of the runs above and of the runs without the fork's
 changes, no nan.
+
+After the rebase onto 6f5774124 (`lunar-kld-rebase.ps1`, 4afebe3c1; the same runs plus a q8_0 cache, the decode
+without the mask skip, `GGML_VK_XE_FA_NO_MASK_SKIP=1`, and `-ub 16` with a q8_0 cache against
+`GGML_VK_XE_FA_DECODE_MAX_N=8`). Mean KLD:
+
+| model | CPU `-ub 256` / q8_0 | prefill fork / off | decode fork / off / no MMVQ | q8_0 `-ub 1` | q8_0 `-ub 16` fork / max n 8 |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.0114 / 0.0114 | 0.0126 / 0.0126 | 0.0121 / 0.0120 / 0.0116 | 0.0125 | 0.0112 / 0.0114 |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.0072 / 0.0082 | 0.0065 / same | 0.0069 / 0.0066 / 0.0068 | 0.0073 | 0.0066 / 0.0066 |
+| gpt-oss-20b UD-Q4_K_XL | 0 / 0.0077 | 0.0069 / same | 0.0046 / 0.0066 / 0.0066 | 0.0072 | 0.0090 / 0.0075 |
+| Qwen3.8-27B UD-Q3_K_XL | 0 / 0.0036 | 0.0048 / 0.0049 | 0.0046 / 0.0043 / 0.0043 | 0.0045 | 0.0042 / 0.0042 |
+
+Within 1-2 standard errors (gpt-oss `-ub 16` +-0.0013), no nan. The runs without the mask skip are bit-identical to
+the fork's: a skipped chunk adds exactly zero.
