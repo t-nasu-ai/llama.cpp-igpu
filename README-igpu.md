@@ -270,8 +270,8 @@ at 9-15 TOPS dense; the upstream int8 XMX shader gives wrong results or is slowe
   MiB, GPU memory of the process -375 / -406 MiB; prompt and token generation t/s and the accepted drafts unchanged.
   It matters most with a DFlash draft: Muse-Glimmer 1.5 30B UD-Q4_K_XL with its DFlash draft (Q4_K_M) 2374 + 68 ->
   125 + 4 MiB, process -2.46 GB (21.3 -> 18.8 GB), token generation 13.0 -> 12.9 t/s (-1%), prompt t/s and accepted
-  drafts unchanged. About a quarter of that at the default `-ub 512`. Keep the value above the draft block
-  (n-max + 1).
+  drafts unchanged. About a quarter of that at the default `-ub 512`. Keep the value at least the draft's block
+  (`dflash.block_size`, 16 for this draft) times the parallel slots.
 - `-fa 0` with a quantized K cache (`-ctk q8_0`): avoid on Vulkan. The KQ matmul then reads a strided quantized K
   view, which the Vulkan backend does not support, so it runs on the CPU. Meteor Lake d8192: Gemma-4 26B-A4B tg32
   14.5 -> 8.4 t/s, Qwen3.6-35B-A3B 19.2 -> 12.9 t/s. With `-fa 0` keep the f16 cache.
