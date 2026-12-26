@@ -4101,8 +4101,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #define IQ_GRID_SPV(base, arr, T, ID) \
         (mmvq_lanes(T, ID, wg_size_subgroup_int, reduc) ? (device->mmvq_iq_shmem ? base##_subgroup_split_len : base##_gridbuf_subgroup_split_len) : \
          device->mmvq_iq_shmem ? arr##_len[reduc]  : (reduc == 0 ? base##_gridbuf_len  : reduc == 1 ? base##_gridbuf_subgroup_len  : base##_gridbuf_subgroup_no_shmem_len)), \
-        (mmvq_lanes(T, ID, wg_size_subgroup_int, reduc) ? (const void *) (device->mmvq_iq_shmem ? base##_subgroup_split_data : base##_gridbuf_subgroup_split_data) : \
-         device->mmvq_iq_shmem ? arr##_data[reduc] : (const void *) (reduc == 0 ? base##_gridbuf_data : reduc == 1 ? base##_gridbuf_subgroup_data : base##_gridbuf_subgroup_no_shmem_data))
+        (mmvq_lanes(T, ID, wg_size_subgroup_int, reduc) ? (device->mmvq_iq_shmem ? base##_subgroup_split_data : base##_gridbuf_subgroup_split_data) : \
+         device->mmvq_iq_shmem ? arr##_data[reduc] : (reduc == 0 ? base##_gridbuf_data : reduc == 1 ? base##_gridbuf_subgroup_data : base##_gridbuf_subgroup_no_shmem_data))
     // (env override > Xe2 tuning > generic default)
     auto const &mmvq_rows    = [&](ggml_type t, uint32_t rows) {
         if (device->mmvq_rows_ovr[t]) return (uint32_t) device->mmvq_rows_ovr[t];
@@ -4323,7 +4323,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                     ggml_vk_xe1_mmvq_large_wg(device, GGML_TYPE_MXFP4, true) || device->architecture == INTEL_XE2;
             if (mxfp4_word) {
                 const size_t len = reduc == 0 ? mul_mat_vec_id_mxfp4_q8_1_f32_word_len : reduc == 1 ? mul_mat_vec_id_mxfp4_q8_1_f32_word_subgroup_len : mul_mat_vec_id_mxfp4_q8_1_f32_word_subgroup_no_shmem_len;
-                const void * data = reduc == 0 ? (const void *) mul_mat_vec_id_mxfp4_q8_1_f32_word_data : reduc == 1 ? (const void *) mul_mat_vec_id_mxfp4_q8_1_f32_word_subgroup_data : (const void *) mul_mat_vec_id_mxfp4_q8_1_f32_word_subgroup_no_shmem_data;
+                const char * data = reduc == 0 ? mul_mat_vec_id_mxfp4_q8_1_f32_word_data : reduc == 1 ? mul_mat_vec_id_mxfp4_q8_1_f32_word_subgroup_data : mul_mat_vec_id_mxfp4_q8_1_f32_word_subgroup_no_shmem_data;
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_MXFP4], "mul_mat_vec_id_mxfp4_q8_1_f32_word", len, data, "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mmvq_id_rows(GGML_TYPE_MXFP4, rm_id(2*rm_stdq_int)), 1, 1}, {wg_size_subgroup_int, mmvq_id_rows(GGML_TYPE_MXFP4, rm_id(2*rm_stdq_int)), 1, 0}, 1, true, use_subgroups, subgroup_size_int);
             } else {
                 ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[w][GGML_TYPE_MXFP4], "mul_mat_vec_id_mxfp4_q8_1_f32", mmvq_lanes(GGML_TYPE_MXFP4, true, wg_size_subgroup_int, reduc) ? mul_mat_vec_id_mxfp4_q8_1_f32_subgroup_split_len : arr_dmmv_id_mxfp4_q8_1_f32_len[reduc], mmvq_lanes(GGML_TYPE_MXFP4, true, wg_size_subgroup_int, reduc) ? mul_mat_vec_id_mxfp4_q8_1_f32_subgroup_split_data : arr_dmmv_id_mxfp4_q8_1_f32_data[reduc], "main", mul_mat_vec_id_num_bindings, sizeof(vk_mat_vec_id_push_constants), {mmvq_id_rows(GGML_TYPE_MXFP4, rm_id(2*rm_stdq_int)), 1, 1}, {wg_size_subgroup_int, mmvq_id_rows(GGML_TYPE_MXFP4, rm_id(2*rm_stdq_int)), 1, mmvq_lanes(GGML_TYPE_MXFP4, true, wg_size_subgroup_int, reduc)}, 1, true, use_subgroups, subgroup_size_int);
@@ -4528,7 +4528,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         ggml_vk_create_pipeline(device, device->pipeline_quantize_q8_1_x4, "quantize_q8_1_x4", quantize_q8_1_x4_len, quantize_q8_1_x4_data, "main", 2, sizeof(vk_quantize_q8_1_push_constants), {32 * device->subgroup_size / 8, 1, 1}, { device->subgroup_size }, 1);
     }
 
-#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     if (ggml_vk_mmq_reg_enabled(device)) {
         // 2 rows per lane, 16 tokens per subgroup, 1 or 4 subgroups per workgroup
         for (uint32_t i = 0; i < 2; i++) {
@@ -4567,7 +4566,6 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             ggml_vk_create_pipeline(device, device->pipeline_cvt_mxfp4_w8, "cvt_mxfp4_w8", cvt_mxfp4_w8_len, cvt_mxfp4_w8_data, "main", 3, 3 * sizeof(uint32_t), {128, 1, 1}, {}, 1);
         }
     }
-#endif
 
     if (ggml_vk_fa_lpg_enabled(device)) {
         ggml_vk_create_pipeline(device, device->pipeline_fa_lpg, "flash_attn_lpg", flash_attn_lpg_len, flash_attn_lpg_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
@@ -5210,7 +5208,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     return want;
                 };
                 const size_t skq_len = use_clustered_reduce ? gated_delta_net_skq_f32_len : gated_delta_net_skq_f32_nocluster_len;
-                const void * skq_data = use_clustered_reduce ? (const void *)gated_delta_net_skq_f32_data : (const void *)gated_delta_net_skq_f32_nocluster_data;
+                const char * skq_data = use_clustered_reduce ? gated_delta_net_skq_f32_data : gated_delta_net_skq_f32_nocluster_data;
                 for (uint32_t kda = 0; kda < 2; kda++) {
                     ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net[si][kda][0],
                         gdn_names[si][kda], skq_len, skq_data, "main", 7, sizeof(vk_op_gated_delta_net_push_constants),
