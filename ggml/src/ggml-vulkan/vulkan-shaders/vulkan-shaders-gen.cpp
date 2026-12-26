@@ -769,7 +769,6 @@ void process_shaders() {
     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});
 
     string_to_spv("quantize_q8_1_x4", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}});
-#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
     string_to_spv("mul_mmq_reg_q8_0", "mul_mmq_reg_q8_0.comp", {});
     string_to_spv("mul_mmq_reg_id_q2_k", "mul_mmq_reg_id.comp", {});
     string_to_spv("mul_mmq_reg_id_q3_k", "mul_mmq_reg_id.comp", {{"DATA_A_Q3_K", "1"}});
@@ -793,7 +792,6 @@ void process_shaders() {
     string_to_spv("cvt_q4_k_w8", "cvt_q4_k_w8.comp", {});
     string_to_spv("cvt_q5_k_w8", "cvt_q5_k_w8.comp", {});
     string_to_spv("cvt_q6_k_w8", "cvt_q6_k_w8.comp", {});
-#endif
     string_to_spv("quantize_q8_1_x4_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}});
     string_to_spv("quantize_q8_1_bf16_x4", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"DATA_A_BF16", "1"}});
     string_to_spv("quantize_q8_1_bf16_x4_subgroup", "quantize_q8_1.comp", {{"QBLOCK_X4", "1"}, {"USE_SUBGROUPS", "1"}, {"DATA_A_BF16", "1"}});
@@ -1174,7 +1172,8 @@ void write_output_files(const char * header, const char * source) {
 
     for (const std::string btype : {"f16", "f32", "q8_1"}) {
         for (const auto & type : type_names) {
-            if (btype == "q8_1" && !is_legacy_quant(type) && type != "mxfp4" && !is_k_quant(type) && type != "iq1_s" && type != "iq1_m" && type != "iq4_xs") {
+            if (btype == "q8_1" && !is_legacy_quant(type) && type != "mxfp4" && !is_k_quant(type) && type != "iq1_s" && type != "iq1_m" && type != "iq4_xs" && type != "iq4_nl" && type != "iq2_s" && type != "iq3_s" &&
+                type != "iq2_xxs" && type != "iq2_xs" && type != "iq3_xxs") {
                 continue;
             }
             write_dmmv(type, btype, false, false);
@@ -1187,40 +1186,6 @@ void write_output_files(const char * header, const char * source) {
                     write_dmmv(type, btype, true, true);
                 }
             }
-            if (t0 == 1) {
-                data << "};\n";
-                len  << "};\n";
-            }
-        }
-        src << data.str();
-        src << len.str();
-    }
-
-    std::vector<std::string> btypes = {"f16", "f32"};
-
-    btypes.push_back("q8_1");
-
-    for (const std::string& btype : btypes) {
-    for (const auto& tname : type_names) {
-        if (btype == "q8_1" && !is_legacy_quant(tname) && tname != "mxfp4" && !is_k_quant(tname) && tname != "iq1_s" && tname != "iq1_m" && tname != "iq4_xs" && tname != "iq4_nl" && tname != "iq2_s" && tname != "iq3_s" &&
-            tname != "iq2_xxs" && tname != "iq2_xs" && tname != "iq3_xxs") {
-            continue;
-        }
-        hdr << "extern const void * arr_dmmv_"   << tname << "_" << btype << "_f32_data[3];\n";
-        hdr << "extern const uint64_t arr_dmmv_" << tname << "_" << btype << "_f32_len[3];\n";
-        if (basename(input_filepath) == "mul_mat_vec.comp") {
-            src << "const void * arr_dmmv_"   << tname << "_" << btype << "_f32_data[3] = {mul_mat_vec_" << tname << "_" << btype << "_f32_data, mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_data, mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_no_shmem_data};\n";
-            src << "const uint64_t arr_dmmv_" << tname << "_" << btype << "_f32_len[3] =  {mul_mat_vec_" << tname << "_" << btype << "_f32_len,  mul_mat_vec_" << tname << "_" << btype << "_f32_subgroup_len, mul_mat_vec_"  << tname << "_" << btype << "_f32_subgroup_no_shmem_len};\n";
-        }
-
-        if (btype == "f16") {
-            continue;
-        }
-        hdr << "extern const void * arr_dmmv_id_"   << tname << "_" << btype << "_f32_data[3];\n";
-        hdr << "extern const uint64_t arr_dmmv_id_" << tname << "_" << btype << "_f32_len[3];\n";
-        if (basename(input_filepath) == "mul_mat_vec.comp") {
-            src << "const void * arr_dmmv_id_"   << tname << "_" << btype << "_f32_data[3] = {mul_mat_vec_id_" << tname << "_" << btype << "_f32_data, mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_data, mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_no_shmem_data};\n";
-            src << "const uint64_t arr_dmmv_id_" << tname << "_" << btype << "_f32_len[3] =  {mul_mat_vec_id_" << tname << "_" << btype << "_f32_len,  mul_mat_vec_id_" << tname << "_" << btype << "_f32_subgroup_len, mul_mat_vec_id_"  << tname << "_" << btype << "_f32_subgroup_no_shmem_len};\n";
         }
     }
     hdr.close();
