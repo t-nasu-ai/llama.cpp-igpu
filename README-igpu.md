@@ -264,6 +264,12 @@ at 9-15 TOPS dense; the upstream int8 XMX shader gives wrong results or is slowe
   --spec-draft-n-max 7 --spec-draft-p-min 0.6` and Prism's sampling, `--temp 1.0 --top-k 20 --top-p 0.95`, plus
   `--presence-penalty 1.0`. Lunar Lake 21.9 t/s against 11.7 without MTP (see "Ternary Q2_0 on Lunar Lake").
   The f16 cache is about 64 KB per token (16 attention layers), 2 GB at 32k context.
+- MTP with `-ub 2048` and little memory left: add `--spec-draft-n-ubatch 128`. Without it the draft context takes
+  the target's `-ub`, and its compute buffer is sized for that. Lunar Lake, `-ub 2048`, q8_0 cache, n-max 3: draft
+  compute buffer Qwen3.6 (built-in head) 288 + 96 -> 18 + 6 MiB, Gemma-4 with the head file 312 + 120 -> 19.5 + 7.5
+  MiB, GPU memory of the process -375 / -406 MiB; prompt and token generation t/s and the accepted drafts unchanged.
+  About a quarter of that at the default `-ub 512`. Not measured with DFlash drafts, which decode a whole block per
+  pass: leave them at the default.
 - `-fa 0` with a quantized K cache (`-ctk q8_0`): avoid on Vulkan. The KQ matmul then reads a strided quantized K
   view, which the Vulkan backend does not support, so it runs on the CPU. Meteor Lake d8192: Gemma-4 26B-A4B tg32
   14.5 -> 8.4 t/s, Qwen3.6-35B-A3B 19.2 -> 12.9 t/s. With `-fa 0` keep the f16 cache.
