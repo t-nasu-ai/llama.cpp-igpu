@@ -41,6 +41,9 @@
   Lunar Lake and Meteor Lake (MUL_MAT 2958, MUL_MAT_ID 1510, FLASH_ATTN_EXT 6135, GATED_DELTA_NET 98). llama-bench
   old vs new: Lunar Lake within 3% except a q8_0 cache at 2-16 tokens at depth 16384 (0.94-0.98x, upstream's decode
   kernel; see lunar-lake.md); Meteor Lake (135H, driver 9150) pp512 / tg128 1.00-1.05x.
+- Meteor Lake, MTP with Gemma-4: the 4-token verify costs 2x a token, the MoE mat-vec 4.6x. A grouped MoE mat-vec
+  that reads each shared expert once (4 tokens use 57-68% of 4 x 8 experts) was not faster; the cause is open (see
+  meteor-lake.md). Left: flash attention for 2-8 tokens with 2 query heads per KV head (Gemma-4 sliding layers).
 - Meteor Lake: IQ2_XS / IQ3_XXS MMVQ not measured (off by default there, `GGML_VK_FORCE_MMVQ=1`). IQ2_XXS is on:
   Qwen3.6-35B-A3B UD-IQ2_XXS tg128 18.55 (fp16 for IQ2_XXS) vs 19.70 t/s (MMVQ forced), 4 alternating rounds, f32e39e.
 - Lunar Lake: the phase 2 shape of the flash attention decode costs Qwen3.6-35B-A3B about 0.8% at depth 12288
