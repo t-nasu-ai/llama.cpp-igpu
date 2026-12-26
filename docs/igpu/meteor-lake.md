@@ -597,6 +597,57 @@ tg (it runs one op at a time). The loads were half of the gain, the table the ot
 was slower than the table per value. lavapipe: MUL_MAT_ID mxfp4 99/99 (forced on); a wrong shift and a wrong decode
 constant fail 48 cases; the decode compared offline with kvalues_mxfp4 for every code and int8 activation: 0 errors.
 
+## MTP with Gemma-4 on Meteor Lake: the verify step, and a grouped MoE mat-vec (tried, not kept)
+
+`mtl-mtp-bench.ps1` (llama-server, a ~10k-token prompt, 1000 tokens, `--temp 0`, q8_0 cache, n-min 0, p-min 0.6),
+driver 32.0.101.9150, median of 2 rounds:
+
+| model | no MTP | n-max 3 | n-max 5 | n-max 7 | accepted per step (n-max 3 / 5 / 7) |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S (built-in head) | 15.6 | 22.8 (1.46x) | 23.6 (1.51x) | 24.2 (1.55x) | 2.51 / 2.95 / 3.24 |
+| Gemma-4 26B-A4B UD-IQ4_NL + MTP head Q8_0 | 12.8 | 14.9 (1.17x) | 15.0 (1.18x) | 13.4 (1.05x) | 2.82 / 3.55 / 3.72 |
+
+A second session gave Qwen3.6 1.40-1.44x and Gemma-4 1.15-1.16x. Gemma-4 accepts as many tokens per step as Qwen3.6
+but gains little. `mtl-gemma-mtp-prof.ps1` splits a step (n-max 3, perf logger in llama-server): 2.8 draft graphs of
+10.6 ms and one verify graph of 4 tokens, 156 ms, against 75-81 ms for a token without MTP; wall time per step ~193
+ms, so CPU and barriers are a few ms. The verify of the main model, llama-bench at depth 10240, perf logger:
+
+| op | 1 token | 4 tokens | ratio |
+|---|---|---|---|
+| MoE mat-vec (MUL_MAT_ID) | 17.8 ms | 81.7 ms | 4.59x |
+| dense mat-vec | 43.0 ms | 45.0 ms | 1.05x |
+| FLASH_ATTN_EXT | 14.2 ms | 30.6 ms | 2.15x |
+| graph | 82 ms | 166 ms | 2.0x |
+
+(Qwen3.6: 1.70x for the graph, MoE 3.96x, FA 1.21x.) Gemma-4's MoE runs the fp16 mat-vec here (IQ3_S gate/up at
+k=2816 and IQ4_NL down), one dispatch per token, each reading its 8 experts. The sliding window layers (2 query heads
+per KV head) take 219 -> 609 us per call from 1 to 4 tokens.
+
+Experts shared by consecutive tokens (`mtl-moe-overlap.ps1`, a probe tool that decodes real text in batches of 8 and
+counts the distinct experts per MoE layer; texts: two generated outputs and the C++ prompt): distinct / (tokens x
+experts per token) at 4 tokens Gemma-4 0.61-0.62 (128 experts, 8 used; random choice would give 0.91), Qwen3.6
+0.65-0.68, Qwen3-Coder 0.62-0.63, gpt-oss 0.57-0.61; at 8 tokens 0.39-0.55.
+
+Tried: one dispatch over all (slot, token) pairs, the first pair of an expert computing every token that uses it with
+up to 8 columns (NUM_COLS 2 / 4 / 8), the other pairs returning at once; column offsets from a table in the shared
+mat-vec header, so the weights of a shared expert are read once. lavapipe MUL_MAT_ID 1645/1645 (130 new cases with
+2-8 tokens, shared / all-shared / few shared experts, -1 slots); a wrong column offset fails 322. Meteor Lake, Gemma-4
+pp4 at depth 10240, MUL_MAT_ID per call, old -> grouped:
+
+| version | IQ3_S gate/up | IQ4_NL down |
+|---|---|---|
+| old (one dispatch per token) | 1,359-1,418 us | 1,014-1,058 us |
+| grouped, every column computed | 1,627 | 1,272 |
+| grouped, columns past the count skipped | 1,430 | 1,071 |
+| grouped, column table in registers | 1,410 | 1,023 |
+
+MTP t/s with the second version 0.98-1.03x, llama-bench pp2-pp8 within noise. Reading 40% fewer weights does not
+make it faster: per call the old path costs ~42-44 us per (token, expert) pair at 1 and 4 tokens, the grouped one ~74
+us per expert with 1.65 tokens on average. The dense mat-vec, by contrast, takes 4 columns for +15% (Q8_0 92 -> 106
+us), so the cost of the MoE mat-vec is neither the weight reads nor the columns; why it scales with the pairs is open
+(access pattern across experts, workgroup balance). `GGML_VK_FORCE_MMVQ=1` does not change the MoE times here
+(1,418 / 1,411 us). Not kept.
+
 ## Token generation with flash attention on Meteor Lake
 
 At long context the decode attention read the KV cache at about 11 GB/s (Qwen3.6, depth 16384: 16.6 of 66 ms per
