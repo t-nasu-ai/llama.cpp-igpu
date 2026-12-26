@@ -586,8 +586,29 @@ no Xe2-only knob and stay on). 3 rounds (2 at depth 16384), the order of the thr
 The token generation lead over upstream is the fork's Xe2 work (at depth 0 mostly the MMVQ selection and shapes, the
 only one of the six knobs on that path). In prefill the Xe2 changes give 4-5% on Qwen3.6 (Gated DeltaNet) and 5% at
 depth 16384, where upstream is still 2% ahead (its Intel prefill kernel for a quantized cache, #34246, and later
-changes); the six knobs were turned off together, so which of them still matters against upstream is open. Upstream's
+changes); the six knobs were turned off together here, the prefill ones one at a time below. Upstream's
 Xe2 int8 coopmat matmul (#35560) does not change pp512 here.
+
+The prefill knobs one at a time (`lunar-prefill-knobs.ps1`, same day, c696550b9, the same upstream build, pp512
+only, 3 rounds at depth 0 and 2 at depth 16384 with `-fa 1` and a q8_0 cache, median t/s, ratio to the fork):
+
+| Model | Test | fork | no QK split | Gated DeltaNet off | upstream |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ2_XXS | pp512 | 668.2 | 1.01x | 0.96x | 1.00x |
+| Qwen3.6-35B-A3B UD-IQ3_S | pp512 | 661.4 | 1.00x | 0.96x | 0.99x |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | pp512 | 855.4 | 1.00x | - | 1.00x |
+| Gemma-4 26B-A4B UD-IQ4_NL | pp512 | 823.9 | 0.99x | - | 0.95x |
+| gpt-oss-20b UD-Q4_K_XL | pp512 | 887.1 | 0.76x | - | 1.01x |
+| Qwen3.6 UD-IQ3_S | pp512 @ d16384 | 465.4 | 0.99x | 0.96x | 1.01x |
+| Gemma-4 26B-A4B UD-IQ4_NL | pp512 @ d16384 | 480.1 | 0.92x | - | 0.91x |
+| gpt-oss-20b UD-Q4_K_XL | pp512 @ d16384 | 599.3 | 0.92x | - | 1.06x |
+
+No QK split is `GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT=1`, Gated DeltaNet off `GGML_VK_GDN_TB=1 GGML_VK_GDN_COPY_V=-1`
+(Qwen3.6 only). The QK split is what keeps Gemma-4 (head size 512) 9% ahead of upstream at depth 16384: without it the
+fork is at upstream's 438 t/s. The Gated DeltaNet changes give Qwen3.6 4% at any depth. Both stay. gpt-oss swings
+between rounds (depth 0: 500-965 t/s, depth 16384: 470-645; the other models within about 2%), so its 0.76x without
+the QK split (head size 64 has no QK split) and upstream's 1.06x are noise. Qwen3.6 at depth 16384 is level with
+upstream (1.01x; the 0.98x above was noise).
 
 ### Rebase onto 6f5774124: upstream's q8_0 decode kernel
 
