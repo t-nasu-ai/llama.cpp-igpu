@@ -330,3 +330,9 @@ MTP and KLD checks: [docs/igpu/mtp-kld.md](docs/igpu/mtp-kld.md).
 git fetch upstream
 git rebase upstream/master
 ```
+
+Since 2026-12-27 the fork is on upstream d6d4bb970 (#33639): shaders are embedded as GLSL source and compiled at
+runtime with shaderc, so glslc is no longer needed. The first configure downloads the shaderc sources from GitHub and
+the first build takes longer. Each shader variant is compiled the first time it is used, which adds to the model load
+and the first run. The rebase onto the latest upstream comes next; upstream's IQ1/IQ2 integer dot MMQ (#34096)
+overlaps the fork's and will be measured against it.
