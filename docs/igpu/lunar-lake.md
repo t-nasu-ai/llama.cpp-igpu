@@ -633,6 +633,26 @@ Tried and not kept: the fork's q8_0 loader (16-bit words, one `bitfieldExtract` 
 layers 157 -> 187 us. The remaining difference is the V staging: the fork stored the dequantized V tile as TM x TK
 tiles (stride TM), upstream stores rows of Bc. Kept upstream's kernel.
 
+### Rebase onto d6d4bb970: runtime shader compile
+
+`rebase1-check.ps1`, 2026-12-27, driver 32.0.101.9150: igpu b1bb8a5f0 (on upstream d6d4bb970, #33639, shaders compiled
+at runtime with shaderc) against c696550b9 (before, glslc of Vulkan SDK 1.4.363), alternating, median t/s.
+`test-backend-ops` with the new build: MUL_MAT iq\* 540/540, MUL_MAT_ID iq\* 189/189, mxfp4 82/82 and 101/101, q8_0
+111/111, GATED_DELTA_NET 98/98.
+
+| Model | pp512 | tg128 | pp512 @ d16384 | tg32 @ d16384 | load |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 1.02x | 1.00x | | | 7.0 -> 7.7 s |
+| Qwen3.6-35B-A3B UD-IQ3_S | 1.00x | 1.00x | 0.98x | 1.00x | 8.5 -> 9.1 s |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 1.01x | 0.99x | | | 7.0 -> 7.7 s |
+| Gemma-4 26B-A4B UD-IQ4_NL | 0.97x | 0.99x | 1.06x | 1.00x | 8.9 -> 9.7 s |
+| gpt-oss-20b UD-Q4_K_XL | 1.00x | 1.01x | 1.02x | 1.00x | 7.2 -> 7.9 s |
+
+Depth 16384 with `-fa 1` and a q8_0 cache, 2 rounds; the 0.97x and 1.06x of Gemma-4 are within its round-to-round
+spread. Load is the wall time of a whole `llama-bench -p 0 -n 16` process, 3 rounds: +0.6-0.8 s every time (the
+shaders are compiled again in every process), and 17.6 s instead of 9.1 s for the first run of Qwen3.6 IQ3_S with the
+new build (the driver compiled the new pipelines; its cache holds them afterwards).
+
 ## What the profiles say (Lunar Lake, tg)
 
 - Large dense mat-vecs (lm_head, big FFNs) reach about 100 GB/s of the ~136 GB/s theoretical bandwidth.
