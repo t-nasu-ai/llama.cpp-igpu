@@ -334,5 +334,6 @@ git rebase upstream/master
 Since 2026-12-27 the fork is on upstream d6d4bb970 (#33639): shaders are embedded as GLSL source and compiled at
 runtime with shaderc, so glslc is no longer needed. The first configure downloads the shaderc sources from GitHub and
 the first build takes longer. Each shader variant is compiled the first time it is used, which adds to the model load
-and the first run. The rebase onto the latest upstream comes next; upstream's IQ1/IQ2 integer dot MMQ (#34096)
-overlaps the fork's and will be measured against it.
+and the first run: +1.7-3.7 s per process on Meteor Lake, +0.6-0.8 s on Lunar Lake; speed is unchanged on both (all
+tests within noise, meteor-lake.md and lunar-lake.md). The rebase onto the latest upstream comes next; upstream's
+IQ1/IQ2 integer dot MMQ (#34096) overlaps the fork's and will be measured against it.

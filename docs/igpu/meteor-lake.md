@@ -597,6 +597,27 @@ tg (it runs one op at a time). The loads were half of the gain, the table the ot
 was slower than the table per value. lavapipe: MUL_MAT_ID mxfp4 99/99 (forced on); a wrong shift and a wrong decode
 constant fail 48 cases; the decode compared offline with kvalues_mxfp4 for every code and int8 activation: 0 errors.
 
+## Rebase onto d6d4bb970: runtime shader compile (Meteor Lake)
+
+`rebase1-check.ps1`, 2026-12-27, driver 32.0.101.9150: igpu b1bb8a5f0 (on upstream d6d4bb970, #33639, shaders compiled
+at runtime with shaderc) against c696550b9 (before, glslc of Vulkan SDK 1.4.363), alternating, median t/s.
+`test-backend-ops` with the new build: MUL_MAT iq\* 540/540, MUL_MAT_ID iq\* 189/189, mxfp4 82/82 and 101/101, q8_0
+111/111, GATED_DELTA_NET 98/98.
+
+| Model | pp512 | tg128 | pp512 @ d16384 | tg32 @ d16384 | load |
+|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 0.99x | 0.98x | | | 9.9 -> 12.6 s |
+| Qwen3.6-35B-A3B UD-IQ3_S | 1.00x | 1.01x | 0.99x | 1.03x | 11.9 -> 14.4 s |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.99x | 0.97x | | | 8.8 -> 11.6 s |
+| Gemma-4 26B-A4B UD-IQ4_NL | 1.00x | 1.02x | 1.05x | 1.06x | 11.9 -> 15.6 s |
+| gpt-oss-20b UD-Q4_K_XL | 1.00x | 1.02x | 0.99x | 0.96x | 9.9 -> 11.6 s |
+
+Depth 16384 with `-fa 1` and a q8_0 cache, 2 rounds. Qwen3.6 IQ3_S at depth 16384 was 0.93x in that run; 4 more rounds
+(`mtl-rt-qwen.ps1`) gave 0.993x (old 193.9-205.2, new 196.6-203.4 t/s), and the perf logger shows no slower op (new
+0.93-1.00x per op). Load is the wall time of a whole `llama-bench -p 0 -n 16` process, 3 rounds: +1.7-3.7 s (1.18-1.32x)
+every time, because the shaders are compiled again in every process (shaderc's cache is in memory only); on Lunar
+Lake it is +0.6-0.8 s.
+
 ## MTP with Gemma-4 on Meteor Lake: the verify step, and a grouped MoE mat-vec (tried, not kept)
 
 `mtl-mtp-bench.ps1` (llama-server, a ~10k-token prompt, 1000 tokens, `--temp 0`, q8_0 cache, n-min 0, p-min 0.6),
