@@ -618,6 +618,43 @@ Depth 16384 with `-fa 1` and a q8_0 cache, 2 rounds. Qwen3.6 IQ3_S at depth 1638
 every time, because the shaders are compiled again in every process (shaderc's cache is in memory only); on Lunar
 Lake it is +0.6-0.8 s.
 
+## Rebase onto upstream b13725 (Meteor Lake)
+
+`rebase2-check.ps1`, 2026-12-27, driver 32.0.101.9150: the fork on upstream b13725 (3bc92c891, f1ff618b5) against
+b1bb8a5f0 (on d6d4bb970), alternating, median t/s, 3 rounds (2 at depth 16384). `test-backend-ops` with the new build:
+MUL_MAT iq\* 590/590, MUL_MAT_ID iq\* 234/234, mxfp4 89/89 and 134/134, q8_0 163/163, q2_K/q4_K/q6_K 365/365, MUL_MAT_ID
+q2_K/q3_K 67/67, GATED_DELTA_NET 98/98, FLASH_ATTN_EXT hs 64/256 2391/2391, MUL_MAT_EPILOGUE 249/249, MUL_MAT_ID_FUSION
+14/14, MOE_DOWN_SUM 79/79.
+
+| Model | pp512 | tg128 | pp2048 `-ub 2048` | pp512 @ d16384 | tg32 @ d16384 | load |
+|---|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 1.03x | 1.02x | 1.07x | | | 7.3 -> 8.3 s |
+| Qwen3.6-35B-A3B UD-IQ3_S | 1.08x | 1.06x | 1.03x | 1.04x | 1.00x | 12.5 -> 13.3 s |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 1.03x | 0.99x | | | | 9.8 -> 10.5 s |
+| Gemma-4 26B-A4B UD-IQ4_NL | 0.98x | 1.08x | | 0.98x | 1.02x | 13.1 -> 12.8 s |
+| gpt-oss-20b UD-Q4_K_XL | 0.96x | 1.04x | | 1.02x | 0.92x | 6.8 -> 7.3 s |
+
+The two slower gpt-oss rows were noise: 4 more alternating rounds (`next-ops.ps1`) gave tg32 @ d16384 1.015x (old
+16.7-19.0, new 17.6-18.9) and pp512 1.001x (old 343.4-364.7, new 353.2-363.8). Upstream's IQ1/IQ2 integer dot MMQ
+(#34096) replaces the fork's IQ1_S/IQ1_M/IQ2_XXS/IQ2_XS/IQ2_S shaders; with the MoE matmul at subgroup size 8 it is as
+fast (IQ2_XXS rows above). The fork's IQ3_XXS MMQ now uses upstream's helpers.
+
+A first build of the port lost tg on MoE models (Qwen3-Coder 31.8 -> 8.8, gpt-oss 26.0 -> 19.7 t/s): upstream's fused
+MoE down projection (MOE_DOWN_SUM, #33745) has no MMVQ path and took the down projection away from it. On Intel the
+fusion is now skipped where MMVQ would run the down projection (`GGML_VK_MOE_FUSE_MMVQ=1` keeps it).
+
+KLD against CPU logits (`mtl-kld-next.ps1`, f1ff618b5; "fork off" also sets
+`GGML_VK_MOE_FUSE_MMVQ=1`). Mean KLD, fork / fork off:
+
+| Model | `-ub 2048` (20 chunks) | q8_0 cache `-ub 512` | `-ub 8` / `-ub 1` (4 chunks) | CPU `-ub 256` |
+|---|---|---|---|---|
+| gpt-oss-20b UD-Q4_K_XL | 0.0058 / 0.0065 | lpg 0.0077 / 0.0094 | `-ub 1` 0.0065, byte loads 0.0071 | 0.0000 |
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.0127 / 0.0129 | 0.0127 / 0.0125 | 0.0111 / 0.0120 | 0.0110 |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.0068 / 0.0067 | 0.0072 / 0.0070 | 0.0069 / 0.0067 | 0.0070 |
+
+lpg on / off for gpt-oss at `-ub 4`: q8_0 cache 0.0054 / 0.0080, split 64 0.0054 / 0.0064. No nan; every fork run is
+within 1-2 standard errors of its fork-off run.
+
 ## MTP with Gemma-4 on Meteor Lake: the verify step, and a grouped MoE mat-vec (tried, not kept)
 
 `mtl-mtp-bench.ps1` (llama-server, a ~10k-token prompt, 1000 tokens, `--temp 0`, q8_0 cache, n-min 0, p-min 0.6),

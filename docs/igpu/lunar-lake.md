@@ -653,6 +653,46 @@ spread. Load is the wall time of a whole `llama-bench -p 0 -n 16` process, 3 rou
 shaders are compiled again in every process), and 17.6 s instead of 9.1 s for the first run of Qwen3.6 IQ3_S with the
 new build (the driver compiled the new pipelines; its cache holds them afterwards).
 
+### Rebase onto upstream b13725
+
+`rebase2-check.ps1`, 2026-12-27, driver 32.0.101.9150: the fork on upstream b13725 (3bc92c891, f1ff618b5) against
+b1bb8a5f0 (on d6d4bb970), alternating, median t/s, 3 rounds (2 at depth 16384). `test-backend-ops` with the new build:
+the same 12 groups as on Meteor Lake, all pass (MUL_MAT_EPILOGUE 249/249, MOE_DOWN_SUM 79/79).
+
+| Model | pp512 | tg128 | pp2048 `-ub 2048` | pp512 @ d16384 | tg32 @ d16384 | load |
+|---|---|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 1.01x | 1.04x | 1.12x | | | 8.0 -> 8.9 s |
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.99x | 1.03x | 1.01x | 1.03x | 1.03x | 9.1 -> 10.3 s |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 1.01x | 1.01x | | | | 8.0 -> 9.3 s |
+| Gemma-4 26B-A4B UD-IQ4_NL | 0.96x | 1.01x | | 1.00x | 1.03x | 10.1 -> 10.4 s |
+| gpt-oss-20b UD-Q4_K_XL | 1.12x | 1.08x | | 1.03x | 1.02x | 8.2 -> 9.0 s |
+
+gpt-oss 1.12x / 1.08x at depth 0 is mostly a slow first old round (606 and 28.9 t/s). Load is +0.3-1.3 s; the
+shaders of upstream's new paths are compiled too.
+
+Gemma-4 pp512 is slower for real: 4 more alternating rounds (`next-ops.ps1`) gave 0.967x (old 813.9 / 824.7 / 828.0
+and one 592.2, new 784.4-794.8). In the perf logger only the MoE gate_up matmul (IQ3_S, MUL_MAT_ID, integer dot MMQ,
+32 rows per expert, so not the int8 conversion) changed: 6962 -> 8130 us per call (+17%); the IQ4_NL down projection
+4920 -> 4975, the dense q8_0 matmuls the same. The IQ3_S MMQ code, its tiles and spec constants are the same as
+before; upstream added two push constants and a weight-scale hook to `mul_mmq.comp`. Not found yet.
+
+The first build of the port aborted on Qwen3.6 and Gemma-4 with "no IQ grid table": upstream's epilogue fusion
+(#33412) creates matmul pipelines with extra bindings, and the fork told the grid-buffer MMVQ pipelines by their
+binding count. They now carry a flag; MUL_MAT_EPILOGUE tests for IQ2_XXS, IQ2_S, IQ3_S and IQ4_NL were added.
+
+KLD against CPU logits (`lunar-kld-next.ps1`, f1ff618b5; "decode, fork off" also
+sets `GGML_VK_MOE_FUSE_MMVQ=1`). Mean KLD:
+
+| Model | prefill fork / off (20 chunks) | decode `-ub 1` fork / off / no MMVQ (6 chunks) | q8_0 cache `-ub 1` / `-ub 16` / max n 8 | CPU `-ub 256` / CPU q8_0 |
+|---|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.0128 / 0.0126 | 0.0118 / 0.0114 / 0.0112 | 0.0119 / 0.0116 / 0.0113 | 0.0110 / 0.0107 |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.0068 / 0.0068 | 0.0069 / 0.0067 / 0.0066 | 0.0069 / 0.0069 / 0.0067 | 0.0070 / 0.0084 |
+| gpt-oss-20b UD-Q4_K_XL | 0.0082 / 0.0082 | 0.0043 / 0.0070 / 0.0068 | 0.0054 / 0.0079 / 0.0063 | 0.0000 / 0.0075 |
+| Qwen3.8-27B UD-Q3_K_XL | 0.0047 / 0.0047 | 0.0045 / 0.0044 / 0.0043 | 0.0045 / 0.0043 / 0.0043 | 0.0000 / 0.0036 |
+
+No nan; every fork run is within 1-2 standard errors of its fork-off run. Prefill fork and fork off are identical for
+Qwen3-Coder and gpt-oss (the prefill runs the XMX matmul, the fork's switches do not touch it).
+
 ## What the profiles say (Lunar Lake, tg)
 
 - Large dense mat-vecs (lm_head, big FFNs) reach about 100 GB/s of the ~136 GB/s theoretical bandwidth.

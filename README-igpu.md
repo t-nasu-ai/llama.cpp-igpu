@@ -23,9 +23,9 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 
 | Area | Change | Status |
 |---|---|---|
-| Prefill, IQ2_S | integer dot (q8_1) MMQ shaders for mul_mat and mul_mat_id | measured |
+| Prefill, IQ2_S | integer dot (q8_1) MMQ shaders for mul_mat and mul_mat_id. Upstream since #34096; the fork uses that code since the rebase onto b13725 | upstream |
 | Prefill, IQ4_NL | integer dot MMQ shaders (upstream only had them on coopmat GPUs). Upstream since #31764; the fork uses that code since the rebase onto 6f5774124 | upstream |
-| Prefill, IQ2_XXS / IQ2_XS / IQ3_XXS | integer dot MMQ shaders | measured (Qwen3.6 UD-IQ2_XXS) |
+| Prefill, IQ2_XXS / IQ2_XS / IQ3_XXS | integer dot MMQ shaders. IQ2_XXS / IQ2_XS upstream since #34096 (the fork uses that code since the rebase onto b13725); IQ3_XXS is the fork's, on upstream's helpers | IQ3_XXS measured (Qwen3.6 UD-IQ2_XXS) |
 | Prefill, MoE (`mul_mat_id` integer dot MMQ) | a tile covers up to BN rows of one expert; columns past the rows the expert has are no longer loaded or multiplied. With 128-256 experts most of a 64-column tile is empty at pp512 | measured on Meteor Lake |
 | Prefill with a quantized KV cache (e.g. `-ctk q8_0 -ctv q8_0`), Xe2 | upstream converts the cache to f16 before flash attention, but then still checked the original type for the Intel flash attention kernels (`xe_fa`) and fell back to the generic scalar shader, 10x slower. The converted cache now uses the Intel kernels. `GGML_VK_XE_FA_NO_DEQUANT=1` restores the old behavior | measured on Lunar Lake |
 | Token generation with a q8_0 KV cache, Xe2 | the Intel flash attention decode kernels read q8_0 K/V directly (dequantized on load) instead of falling back to the generic shader. Upstream since #30641 (also q4_0); the fork uses that code since the rebase onto 6f5774124 and `GGML_VK_XE_FA_NO_Q8_DECODE` is gone. Upstream's kernel is 1.25-1.46x slower per call than the fork's at 2-16 tokens at depth 16384 (pp2-pp16 2-6% slower, tg unchanged; see lunar-lake.md) | upstream; measured on Lunar Lake |
@@ -46,7 +46,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Prefill, Xe-LPG iGPU, MoE Q2_K and Q3_K | the MoE integer dot matmul loads 2 K blocks per shared memory step (`MMQID_BK_STEP`, `GGML_VK_MMQID_BK`); Q2_K spill 864 -> 384 bytes | measured on Meteor Lake |
 | Prefill without flash attention, Xe-LPG iGPU, buffers allocated after the weights | on Meteor Lake a buffer allocated after 11-15 GB of other allocations is slow for latency-bound kernels: SOFT_MAX of the KQ matrix took 0.6-0.9 us per row instead of 0.15-0.26 (4x). `GGML_VK_EARLY_POOL_MB=<n>` allocates n MB at device init, before the weights, and places the buffers allocated once weights exist (compute buffer, KV cache, prealloc) in it; buffers that do not fit are allocated as before. Off by default (the pool always takes its RAM); the log at exit shows the peak use. Lunar Lake: no consistent gain | measured on Meteor Lake and Lunar Lake |
 | gpt-oss on GPUs with f16 cooperative matrix accumulators (Lunar Lake / Xe2) | the MoE down projection of the last layers sums past the f16 limit (65504) in the XMX matmul, which accumulates in f16 for quantized weights: inf, then nan (perplexity nan from the third 512-token chunk with `-fa 0` and `-fa 1`, also in upstream's code path). The model now asks for f32 accumulation (precision policy) for `ffn_down_exps` of gpt-oss only; Lunar Lake perplexity 16.05, pp512 / pp2048 within the noise. `LLAMA_GPT_OSS_DOWN_F16ACC=1` restores the old behavior | measured on Lunar Lake; Meteor Lake unchanged |
-| Prefill, IQ1_S / IQ1_M | integer dot MMQ shaders (`8 * (grid + delta)` is an exact int8); UD-IQ2_XXS quants also contain many IQ1_S tensors | tests pass on Meteor Lake |
+| Prefill, IQ1_S / IQ1_M | integer dot MMQ shaders (`8 * (grid + delta)` is an exact int8); UD-IQ2_XXS quants also contain many IQ1_S tensors. Upstream since #34096; the fork uses that code since the rebase onto b13725 | upstream |
 | Qwen3.5/3.6 (Gated DeltaNet) | `gated_delta_net` variant that shares each token's k/q between 16 subgroups via shared memory (Intel only) | measured |
 | Qwen3.5/3.6 prefill, Xe2 | that variant loads k/q/g/beta of 8 tokens per shared memory block, so the workgroup waits once per 8 tokens instead of every token; calls with more than 1024 tokens keep 1 token per block (slower with 8). `GGML_VK_GDN_TB=N` sets the block size | measured on Lunar Lake |
 | Qwen3.5/3.6 prefill, Xe2, more than 512 tokens per call | v of the delta net is a strided view (32-40 KB per token); the Intel variant now reads it from a contiguous copy (`GGML_VK_GDN_COPY_V`) | measured on Lunar Lake |
@@ -57,9 +57,10 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Token generation, Qwen3.5/3.6 and other delta-net models | when a ubatch reads its single recurrent state from the cell it writes back to (one sequence), use a view of that cell instead of gathering a copy with `GET_ROWS` (graph change, all backends) | measured on Lunar Lake |
 | Token generation, Xe-LPG iGPU + Windows driver | MMVQ per type: Q2_K, Q3_K, Q4_K, Q5_K, IQ2_XXS, IQ2_S, IQ4_XS, IQ3_S for k < 2048, MXFP4 MoE, dense Q8_0 and dense Q6_K (4 rows) with the large workgroup; fp16 for the rest (upstream: fp16 for every type) | measured on Meteor Lake |
 | Token generation, Xe-LPG and Xe2, MXFP4 MoE (gpt-oss) | the mat-vec reads one 17-byte block per lane as 5 aligned words (shifted) instead of single bytes, and decodes the E2M1 codes with integer arithmetic instead of a shared-memory table; 48 -> 59 GB/s, gpt-oss-20b tg128 +21%. Also on Xe2: tg128 +15%. `GGML_VK_MXFP4_MMVQ_WORD=0` turns it off | measured on Meteor Lake and Lunar Lake |
+| Token generation, MoE models, Intel | upstream fuses the MoE down projection with the expert sum (MOE_DOWN_SUM, #33745), a kernel without integer dot; where MMVQ would run the down projection the fusion is skipped (Meteor Lake tg128, plain port -> skipped: Qwen3-Coder-30B-A3B 8.8 -> 31.9, gpt-oss-20b 19.7 -> 27.2 t/s, two sessions). `GGML_VK_MOE_FUSE_MMVQ=1` keeps the fusion | measured on Meteor Lake |
 | Token generation, MMVQ | optional lane split: several rows per subgroup, a few lanes per row (`GGML_VK_MMVQ_LANES`); on by default only for IQ3_S MoE on Xe2 (8 lanes per row) | measured on Lunar Lake |
 
-Upstream already has integer dot MMQ for Q2_K..Q6_K, Q4_0/Q4_1/Q5_x/Q8_0, IQ3_S, IQ4_XS and MXFP4.
+Upstream already has integer dot MMQ for Q2_K..Q6_K, Q4_0/Q4_1/Q5_x/Q8_0, IQ1_S/IQ1_M, IQ2_XXS/IQ2_XS/IQ2_S, IQ3_S, IQ4_XS and MXFP4.
 
 ## Measured results
 
@@ -129,6 +130,19 @@ were measured with a file that was actually UD-IQ3_XXS.
 ## Latest results (December 2026)
 
 The charts and tables above are from 2026-12-27 (b1bb8a5f0 against upstream b13725) and include every row below.
+
+Since then the fork itself is on upstream b13725 (3bc92c891). Against b1bb8a5f0, alternating rounds on the same day:
+
+| GPU | pp512 | tg128 | pp2048 `-ub 2048` | depth 16384, q8_0 cache | load |
+|---|---|---|---|---|---|
+| Meteor Lake | 0.98-1.08x | 0.99-1.08x | 1.03-1.07x | 0.98-1.04x | 0.98-1.14x |
+| Lunar Lake | 0.99-1.01x (Gemma-4 0.97x), gpt-oss 1.12x (noise) | 1.01-1.08x | 1.01-1.12x | 1.00-1.03x | 1.03-1.16x |
+
+Five models each; the slower Meteor Lake gpt-oss rows (pp512 0.96x, tg32 at depth 16384 0.92x) were 1.00x and 1.02x
+in 4 more rounds. Lunar Lake Gemma-4 26B-A4B pp512 is 3% slower: its IQ3_S MoE gate_up matmul takes 17% longer, not
+explained yet. KLD against CPU logits on both GPUs within 1-2 standard errors of the runs without the fork's paths
+(meteor-lake.md, lunar-lake.md).
+
 Changes since 2026-12-04:
 
 | GPU | Change | Result |
@@ -306,8 +320,8 @@ Perplexity catches what the per-op tests miss: overflow of f16 accumulators in a
 see lunar-lake.md). A quick run on a few chunks of this README (`llama-perplexity -f README-igpu.md -c 512 --chunks 4`)
 must give a finite value with and without `-fa`. Before a release the fork's matmul paths are checked against CPU
 logits with the KL divergence (`llama-perplexity --kl-divergence`, base from `-ngl 0 --no-op-offload`), with the
-paths on and off, on Meteor Lake and Lunar Lake. Last check: af75c79c4, both GPUs within 1-2 standard errors of the
-runs without the fork's paths, no nan (meteor-lake.md, lunar-lake.md).
+paths on and off, on Meteor Lake and Lunar Lake. Last check: f1ff618b5 (on upstream b13725), both GPUs within 1-2
+standard errors of the runs without the fork's paths, no nan (meteor-lake.md, lunar-lake.md).
 
 MTP and KLD checks: [docs/igpu/mtp-kld.md](docs/igpu/mtp-kld.md).
 
@@ -322,5 +336,8 @@ Since 2026-12-27 the fork is on upstream d6d4bb970 (#33639): shaders are embedde
 runtime with shaderc, so glslc is no longer needed. The first configure downloads the shaderc sources from GitHub and
 the first build takes longer. Each shader variant is compiled the first time it is used, which adds to the model load
 and the first run: +1.7-3.7 s per process on Meteor Lake, +0.6-0.8 s on Lunar Lake; speed is unchanged on both (all
-tests within noise, meteor-lake.md and lunar-lake.md). The rebase onto the latest upstream comes next; upstream's
-IQ1/IQ2 integer dot MMQ (#34096) overlaps the fork's and will be measured against it.
+tests within noise, meteor-lake.md and lunar-lake.md).
+
+Since 2026-12-27 the fork is on upstream b13725 (3bc92c891). Upstream's IQ1/IQ2 integer dot MMQ (#34096) replaced the
+fork's (as fast on Meteor Lake); the fork's MMVQ shaders use upstream's mat-vec tables and `store_output()`, its MMQ
+switches moved to spec constants 13-15, and its tests are in `tests/test-backend-ops/attention.cpp` and `gemm.cpp`.
