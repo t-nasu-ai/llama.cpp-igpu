@@ -152,35 +152,6 @@ bool result_in_range(const uint e) {
 }
 
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
-// apply the weight scale and the fused ops to one reduced value and write it (also used by the MMVQ lane split)
-void store_result(FLOAT_TYPE v, const in uint32_t j, const in uint32_t d_offset, const in uint32_t row) {
-    APPLY_WEIGHT_SCALE(v, row);
-#ifdef MUL_MAT_ID
-    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-        v += FLOAT_TYPE(data_fuse0[expert_id*p.stride_d + row]);
-    }
-    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE0) != 0) {
-        const uint expert_i0 = gl_GlobalInvocationID.y;
-        v *= FLOAT_TYPE(data_fuse0[expert_i0]);
-    }
-    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SCALE1) != 0) {
-        const uint expert_i0 = gl_GlobalInvocationID.y;
-        v *= FLOAT_TYPE(data_fuse1[expert_i0]);
-    }
-    if (expert_skip) {
-        v = FLOAT_TYPE(0);
-    }
-#else
-    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-        v += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + row]);
-    }
-    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-        v += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + row]);
-    }
-#endif
-    data_d[j*p.batch_stride_d + d_offset + row] = D_TYPE(v);
-}
-
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
@@ -188,10 +159,20 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
         }
     }
 
-    if (tid == 0) {
-        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-                store_result(temp[j][n], j, d_offset, first_row + n);
+    // The workgroup is one full subgroup in this mode, so every invocation has all the sums.
+    [[unroll]] for (uint e0 = 0; e0 < NUM_RESULTS; e0 += BLOCK_SIZE) {
+        const uint e = e0 + tid;
+        const uint j = e / NUM_ROWS;
+        const uint n = e % NUM_ROWS;
+        if (result_in_range(e) && n < num_rows) {
+            // Select the sum with constant indices, because a dynamic index can move temp to memory.
+            FLOAT_TYPE value = FLOAT_TYPE(0);
+            [[unroll]] for (uint jj = 0; jj < NUM_COLS; ++jj) {
+                [[unroll]] for (uint nn = 0; nn < NUM_ROWS; ++nn) {
+                    if (jj * NUM_ROWS + nn == e) {
+                        value = temp[jj][nn];
+                    }
+                }
             }
             store_output(j, n, d_offset, first_row, value);
         }

@@ -96,17 +96,19 @@ layout (constant_id = 9) const uint TK = 1;  // Only needed for coopmat
 layout (constant_id = 10) const uint WARP = 32;
 // Use the mixed signedness dot product, for devices that accelerate only that one
 layout (constant_id = 11) const bool MMQ_SUDOT = false;
+// N-first tile order (AMD GCN); declared for MUL_MAT_ID too so the ids below stay the same
+layout (constant_id = 12) const bool MMQ_N_FIRST = false;
 // Interleave the DP4a chains of all rows of the register tile (types with MMQ_IL_SUPPORTED)
-layout (constant_id = 12) const bool MMQ_IL = false;
+layout (constant_id = 13) const bool MMQ_IL = false;
 // Tiles of B done one after another for each tile of A (1: A tiles first), keeps A in cache for large N
-layout (constant_id = 13) const uint MMQ_SWZ = 1;
+layout (constant_id = 14) const uint MMQ_SWZ = 1;
 
 #define BK 32
 
 #include "mul_mmq_shmem_types.glsl"
 
 #ifdef MUL_MAT_ID
-layout (constant_id = 14) const uint MMQID_BK_STEP = 1;
+layout (constant_id = 15) const uint MMQID_BK_STEP = 1;
 #define BK_STEP MMQID_BK_STEP
 #else
 #ifndef BK_STEP
@@ -121,7 +123,7 @@ shared block_b_cache buf_b[BN * BK_STEP];
 block_a_cache cache_a[WMITER * TM];
 block_b_cache cache_b;
 
-#if defined(DATA_A_Q8_0) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
+#if defined(DATA_A_Q8_0) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
 // These quants are signed. MMQ_SUDOT gives them a bias and uses the sum of each half of the q8_1 block to remove it.
 #define MMQ_B_SUMS
 shared int32_t buf_b_qsum[MMQ_SUDOT ? BN * BK_STEP * 2 : 1];
@@ -147,8 +149,6 @@ void main() {
     const uint row_begin = tile_idx * BN;
     _ne1 = data_row_map[2 + 2 * tile_idx];
     const uint ic = 0;
-#else
-    uint ic = gl_WorkGroupID.y;
 #endif
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
@@ -180,10 +180,10 @@ void main() {
     }
 #endif
     const uint blocks_m = (p.M + BM - 1) / BM;
-    uint ir = gl_WorkGroupID.x % blocks_m;
-    const uint ik = gl_WorkGroupID.x / blocks_m;
+    uint ir = tile_mk % blocks_m;
+    const uint ik = tile_mk / blocks_m;
 #ifndef MUL_MAT_ID
-    if (MMQ_SWZ > 1 && gl_NumWorkGroups.x == blocks_m) {
+    if (MMQ_SWZ > 1 && !MMQ_N_FIRST && gl_NumWorkGroups.x == blocks_m) {
         const uint pid = gl_WorkGroupID.x + gl_WorkGroupID.y * blocks_m;
         const uint per_group = MMQ_SWZ * blocks_m;
         const uint first_n = (pid / per_group) * MMQ_SWZ;
