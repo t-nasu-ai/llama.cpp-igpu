@@ -671,10 +671,28 @@ gpt-oss 1.12x / 1.08x at depth 0 is mostly a slow first old round (606 and 28.9 
 shaders of upstream's new paths are compiled too.
 
 Gemma-4 pp512 is slower for real: 4 more alternating rounds (`next-ops.ps1`) gave 0.967x (old 813.9 / 824.7 / 828.0
-and one 592.2, new 784.4-794.8). In the perf logger only the MoE gate_up matmul (IQ3_S, MUL_MAT_ID, integer dot MMQ,
-32 rows per expert, so not the int8 conversion) changed: 6962 -> 8130 us per call (+17%); the IQ4_NL down projection
-4920 -> 4975, the dense q8_0 matmuls the same. The IQ3_S MMQ code, its tiles and spec constants are the same as
-before; upstream added two push constants and a weight-scale hook to `mul_mmq.comp`. Not found yet.
+and one 592.2, new 784.4-794.8). In the perf logger only the MoE gate_up matmul (IQ3_S, MUL_MAT_ID) changed: 6962 ->
+8130 us per call (+17%); the IQ4_NL down projection 4920 -> 4975, the dense q8_0 matmuls the same. On Lunar Lake with
+the Windows driver this matmul is the f16 XMX shader (`mul_mm.comp` with coopmat; the weights are dequantized into
+shared memory), not integer dot MMQ, so the MMQ ID knobs do nothing (`lunar-iq3s-moe.ps1`: `GGML_VK_MMQID_K_SG=32`,
+`GGML_VK_MMQID_BK=2`, the int8 conversion: new / old 0.95-0.98x every time). Upstream #34104 dequantizes IQ3_S and
+IQ3_XXS 8 values per load (`LOAD_VEC_A=8`) instead of 4. With 4 again (`lunar-iq3s-lv4.ps1`, 4 alternating rounds,
+pp512; gate_up per call, perf logger):
+
+| model | old | new (8) | probe (4) |
+|---|---|---|---|
+| Gemma-4 26B-A4B UD-IQ4_NL | 743.2 | 710.9 (0.956x) | 720.2 (0.969x) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 625.7 | 621.3 (0.993x) | 629.2 (1.006x) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 606.4 | 640.9 (1.057x) | 649.0 (1.070x) |
+| Gemma-4 IQ3_S gate_up, us per call | 7,394 | 8,679 | 7,305 |
+
+The fork now builds IQ3_S and IQ3_XXS with `LOAD_VEC_A=4` again: the gate_up matmul is back at the old time, the three
+models +1.2-1.3% against upstream's 8. Gemma-4 pp512 is still about 3% below b1bb8a5f0, although the gate_up matmul
+alone should give about 6% (40 ms of 690 ms per 512 tokens) and the perf logger totals of the new build were lower
+than the old ones (`next-ops.ps1`); the rest is outside the GPU op times and was not looked into further. On Meteor
+Lake these types run integer dot MMQ in prefill, so the change does not reach them there. lavapipe: MUL_MAT 109/109,
+MUL_MAT_ID 39/39 for IQ3_S / IQ3_XXS through `mul_mm.comp`; a scale error in the IQ3_S dequant fails 27/60 and 7/31, a
+factor 2 in IQ3_XXS 22/49 and 3/8 (0.75 instead of 0.5 in the IQ3_XXS scale stayed within the tolerance).
 
 The first build of the port aborted on Qwen3.6 and Gemma-4 with "no IQ grid table": upstream's epilogue fusion
 (#33412) creates matmul pipelines with extra bindings, and the fork told the grid-buffer MMVQ pipelines by their
