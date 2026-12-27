@@ -3736,14 +3736,14 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                              uint32_t rsgs = 0) {
         auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
         if (!tc.empty()) {
-            // constant_id 11 is MMQ_SUDOT, 12 is MMQ_IL, 13 is MMQ_SWZ, 14 is MMQID_BK_STEP
+            // constant_id 11 is MMQ_SUDOT, 12 MMQ_N_FIRST, 13 MMQ_IL, 14 MMQ_SWZ, 15 MMQID_BK_STEP
             const bool il = ggml_vk_mmq_use_il(device, key.type_a, key.mul_mat_id);
             const uint32_t swz = ggml_vk_mmq_swz(device);
             const uint32_t bk_id = key.mul_mat_id ? ggml_vk_mmqid_bk_step(device, key.type_a) : 1u;
             spec_fn_t mmq_spec = [&, il, swz, bk_id](const std::vector<uint32_t>& wt, bool) {
                 std::vector<uint32_t> spec = wt;
                 spec.push_back(ggml_vk_mmq_use_sudot(device) ? 1u : 0u);
-                // constant_id 12 is MMQ_N_FIRST (also pushed for MUL_MAT_ID to keep the ids)
+                // also pushed for MUL_MAT_ID to keep the ids
                 const bool n_first = !key.mul_mat_id && device->architecture == AMD_GCN &&
                     std::find(gcn_mmq_n_first_types.begin(), gcn_mmq_n_first_types.end(), key.type_a) != gcn_mmq_n_first_types.end();
                 spec.push_back(n_first ? 1u : 0u);
