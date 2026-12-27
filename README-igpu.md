@@ -316,6 +316,10 @@ test-backend-ops -o GATED_DELTA_NET -b Vulkan0
 
 To check a lane split setting, run `MUL_MAT_ID` with the same `GGML_VK_MMVQ_ID_LANES` value.
 
+The random test data hardly covers some quant fields: for IQ3_XXS the quantizer sets the 4-bit block scale to 9-15
+(lunar-lake.md), so an error that matters only for small scales passes the tests. New or rewritten IQ dequant code is
+therefore also checked with KLD on a real model.
+
 On GPUs with matrix cores (e.g. Lunar Lake / Xe2) upstream uses a different matmul path, so the new MMQ shaders are
 not used there. Set `GGML_VK_DISABLE_COOPMAT=1` to exercise them anyway.
 
