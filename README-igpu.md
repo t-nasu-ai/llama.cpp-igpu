@@ -80,69 +80,56 @@ Optimizer mode is not visible there (WMI and the registry show "Balanced" while 
 
 ### Meteor Lake: upstream vs this fork
 
-`bench-compare.ps1`, 2026-12-19: Core Ultra 5 135H, driver 32.0.101.9028, on AC. Upstream ee46715 vs this fork
-00b38e118 (on upstream 4066b9d), `llama-bench` defaults (`-ub 512`, no early pool), 3 alternating rounds (2 at depth
-16384), mean t/s:
+`vs-upstream.ps1` ([docs/igpu](docs/igpu/vs-upstream.ps1)), 2026-12-27: Core Ultra 5 135H, driver 32.0.101.9150,
+Windows power mode "best performance", on AC. Upstream's latest (b13725, 3bc92c891) vs this fork b1bb8a5f0 (on
+upstream d6d4bb970), `llama-bench` defaults, 3 alternating rounds (2 at depth 16384), median t/s:
 
 | model | pp512 upstream | pp512 fork | tg128 upstream | tg128 fork |
 |---|---|---|---|---|
-| Qwen3.6-35B-A3B UD-IQ2_XXS | 74.9 | 365.9 (4.89x) | 19.7 | 24.6 (1.25x) |
-| Qwen3.6-35B-A3B UD-IQ3_S | 77.6 | 337.3 (4.35x) | 18.0 | 20.1 (1.12x) |
-| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 35.2 | 463.0 (13.2x) | 19.2 | 31.9 (1.67x) |
-| Gemma-4 26B-A4B UD-IQ4_NL | 86.4 | 355.4 (4.11x) | 14.9 | 15.8 (1.06x) |
-| gpt-oss-20b UD-Q4_K_XL | 297.6 | 345.8 (1.16x) | 20.3 | 26.3 (1.30x) |
-| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 49.2 | 222.5 (4.53x) | 13.7 | 16.7 (1.22x) |
-| Gemma-4, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 42.7 | 192.7 (4.51x) | 9.4 | 11.5 (1.23x) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 139.2 | 361.0 (2.59x) | 21.2 | 22.4 (1.06x) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 127.9 | 337.8 (2.64x) | 17.6 | 19.6 (1.11x) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 35.0 | 478.8 (13.7x) | 7.8 | 31.4 (4.03x) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 112.2 | 367.2 (3.27x) | 14.5 | 15.7 (1.08x) |
+| gpt-oss-20b UD-Q4_K_XL | 294.5 | 363.3 (1.23x) | 17.1 | 26.1 (1.53x) |
 
-pp2048 with `-ub 2048`, the fork with `GGML_VK_EARLY_POOL_MB=4096` (`bench-compare.ps1 -OnlyUb -ForkPoolMB 4096`,
-a later session the same day; the Gemma-4 depth row from a third with `-OnlyLong`): Qwen3.6 UD-IQ2_XXS 109.6 ->
-487.8 (4.45x), UD-IQ3_S 115.4 -> 477.1 (4.14x), Qwen3-Coder 54.1 -> 453.1 (8.38x), Gemma-4 101.9 -> 475.7 (4.67x),
-gpt-oss 343.3 -> 443.3 (1.29x).
+At depth 16384 with `-fa 1 -ctk q8_0 -ctv q8_0` (pp512 / tg32): Qwen3.6 UD-IQ3_S 40.9 -> 215.7 (5.27x) / 12.8 -> 16.2
+(1.27x), Gemma-4 33.8 -> 190.4 (5.63x) / 9.2 -> 12.8 (1.39x), gpt-oss 100.4 -> 195.5 (1.95x) / 10.4 -> 17.8 (1.71x).
 
-Upstream's MoE Q2_K / Q3_K prefill is very slow on Meteor Lake (Qwen3-Coder pp512 about 35 t/s), hence the 13x; the
-fork's result was checked against CPU logits (meteor-lake.md). Against the table of 2026-12-16 (release
-igpu-b13141-3c79734): the depth 16384 prefill went from 2.66x to 4.53x (flash_attn_lpg with the f16 copy of the
-q8_0 cache), gpt-oss tg128 from 1.00x to 1.30x (MXFP4 mat-vec) and pp2048 from 1.15x to 1.29x (MXFP4 int8
-conversion), Gemma-4 pp2048 from 3.54x to 4.67x (head size 256 / 512 flash attention). Gemma-4 tg at depth 16384 is
-measured with a q8_0 cache here (before the direct q8_0 read; see the KV cache note above). Meteor Lake runs vary
-5-20% with heat; the ratios hold better than the absolute numbers.
-
-Re-checked on 2026-12-21 at a4f94741b (after the `flash_attn_lpg` split over the keys and the direct q8_0 read), two
-sessions against the same upstream ee46715: pp512 4.38-4.41x / 4.74-4.75x / 13.5-13.9x / 4.11-4.20x / 1.17-1.25x,
-tg128 1.14-1.17x / 1.28x / 1.62-1.70x / 1.08-1.10x / 1.25-1.26x in the order of the table, Qwen3.6 at depth 16384
-pp512 3.95-4.26x and tg128 1.13-1.19x. Both builds stay within noise of the table, so it stands: the two changes act
-on batches of 2-31 tokens, which llama-bench defaults do not run, and on Gemma-4's q8_0 token generation (+18%, not in
-this run); for Qwen3.6 tg at depth the direct read is within noise of the copy.
+Upstream has no settings for Xe-LPG: its MoE integer dot matmul runs at subgroup size 16 and spills registers (the
+fork uses 8), its MoE Q2_K / Q3_K prefill stays at about 35 t/s, and it uses the fp16 mat-vec for every type. Its
+IQ2 prefill went 74.9 -> 139.2 since 2026-12-19 (upstream ee46715) with its own IQ1/IQ2 integer dot MMQ (#34096);
+its Qwen3-Coder tg128 went 19.2 -> 7.8. The fork's results were checked against CPU logits (meteor-lake.md). The
+older comparisons (2026-12-16 and 2026-12-19, pp2048 with `-ub 2048`) are in the git history of this file.
 
 ### Lunar Lake: upstream vs this fork
 
-`lunar-vs-upstream.ps1` ([docs/igpu](docs/igpu/lunar-vs-upstream.ps1)), 2026-12-24: Core Ultra 7 268V (Arc 140V),
-driver 32.0.101.9150, Windows power mode "best performance", on AC. Upstream's latest (d5805a3, build 13683) vs this
-fork cfb9a9d20 (on upstream 6f5774124), `llama-bench` defaults, 3 alternating rounds (2 at depth 16384), median t/s:
+`vs-upstream.ps1`, 2026-12-27: Core Ultra 7 268V (Arc 140V), driver 32.0.101.9150, Windows power mode "best
+performance", on AC. Upstream's latest (b13725, 3bc92c891) vs this fork b1bb8a5f0 (on upstream d6d4bb970),
+`llama-bench` defaults, 3 alternating rounds (2 at depth 16384), median t/s:
 
 | model | pp512 upstream | pp512 fork | tg128 upstream | tg128 fork |
 |---|---|---|---|---|
-| Qwen3.6-35B-A3B UD-IQ2_XXS | 667.5 | 664.5 (1.00x) | 31.5 | 35.3 (1.12x) |
-| Qwen3.6-35B-A3B UD-IQ3_S | 644.9 | 657.1 (1.02x) | 29.5 | 32.2 (1.09x) |
-| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 850.4 | 844.1 (0.99x) | 41.2 | 46.7 (1.14x) |
-| Gemma-4 26B-A4B UD-IQ4_NL | 792.4 | 825.7 (1.04x) | 22.1 | 25.1 (1.14x) |
-| gpt-oss-20b UD-Q4_K_XL | 985.0 | 970.9 (0.99x) | 30.5 | 37.9 (1.24x) |
-| Qwen3.6 IQ3_S, depth 16384, `-fa 1 -ctk q8_0 -ctv q8_0` | 475.0 | 465.9 (0.98x) | 26.1 | 27.0 (1.03x) |
+| Qwen3.6-35B-A3B UD-IQ2_XXS | 656.2 | 660.7 (1.01x) | 31.8 | 35.3 (1.11x) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 642.5 | 662.7 (1.03x) | 29.0 | 32.0 (1.10x) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 856.6 | 851.7 (0.99x) | 41.4 | 46.6 (1.13x) |
+| Gemma-4 26B-A4B UD-IQ4_NL | 787.8 | 823.8 (1.05x) | 22.1 | 25.2 (1.14x) |
+| gpt-oss-20b UD-Q4_K_XL | 986.5 | 972.1 (0.99x) | 30.5 | 38.0 (1.25x) |
 
-Token generation is 9-24% faster than upstream's latest, and the fork's Xe2 changes make that difference: with them
-turned off by their knobs (a third setting in the same runs, see lunar-lake.md) tg128 is 0.96-1.03x of upstream.
-Prefill at depth 0 is the same as upstream (the same FP16 XMX matmuls). At depth 16384 with a q8_0 cache upstream has
-caught up: its prefill used to fall back to the scalar shader (167.3 t/s on 2026-12-20, upstream e339c7d) and now
-uses the Intel kernel (#34246), as the fork already did; its tg128 went 19.7 -> 26.1. One fork run of
-Qwen3-Coder pp512 was slow (799.8; the others 844.1 / 849.8). Note: the older tables in
-[lunar-lake.md](docs/igpu/lunar-lake.md) that name "UD-IQ3_S" were measured with a file that was actually UD-IQ3_XXS.
+At depth 16384 with `-fa 1 -ctk q8_0 -ctv q8_0` (pp512 / tg32): Qwen3.6 UD-IQ3_S 459.6 -> 466.4 (1.01x) / 26.0 -> 27.0
+(1.04x), Gemma-4 421.7 -> 477.3 (1.13x) / 18.2 -> 20.6 (1.13x), gpt-oss 652.5 -> 612.8 (0.94x) / 25.1 -> 30.0 (1.20x).
+
+Token generation is 10-25% faster than upstream's latest: the fork's Xe2 changes make that difference (with them off
+by their knobs tg128 was 0.96-1.03x of upstream d5805a3, lunar-lake.md). Prefill at depth 0 is the same as upstream
+(the same XMX matmuls; upstream's new Xe2 int8 coopmat matmuls, #35560, do not change that). At depth 16384 the fork's
+QK split keeps Gemma-4 13% ahead; for gpt-oss (head size 64) upstream is 6% ahead, also in the 2026-12-24 run, which
+the next rebase looks into. Note: the older tables in [lunar-lake.md](docs/igpu/lunar-lake.md) that name "UD-IQ3_S"
+were measured with a file that was actually UD-IQ3_XXS.
 
 
 ## Latest results (December 2026)
 
-The Meteor Lake chart and table above are from 2026-12-19 (00b38e118): they do not include the two `flash_attn_lpg`
-rows below (split over the keys, q8_0 read directly), which change token generation and short batches. The Lunar
-Lake ones are from 2026-12-24 (against upstream's latest) and include every Lunar Lake row. Changes since 2026-12-04:
+The charts and tables above are from 2026-12-27 (b1bb8a5f0 against upstream b13725) and include every row below.
+Changes since 2026-12-04:
 
 | GPU | Change | Result |
 |---|---|---|
