@@ -74,7 +74,8 @@ The charts are drawn from the tables below by `docs/igpu/make_charts.py`; each c
 Measuring on the Meteor Lake laptop: run-to-run noise is 5-10%, and the machine state can move the absolute numbers by
 25-30%. Seen so far: the package power stuck near 40 W on AC until something switched the limit up, and thermal
 throttling (HWiNFO) with the room heated, gone with the heating off (about 20 C lower). Compare settings in
-alternating rounds within one session; treat absolute numbers from different sessions with care.
+alternating rounds within one session, and judge by the median of the rounds (or of the perf logger GPU time per graph),
+not by llama-bench's mean, which one or two slow runs move; treat absolute numbers from different sessions with care.
 The power and thermal state moves the numbers a lot on Meteor Lake and now and then on Lunar Lake: with Dell
 Optimizer "Ultra Performance", thermal throttling made Gemma-4 31B pp1024 at depth 12288 range 95-123 t/s within one
 session on Lunar Lake. The scripts write the Windows power plan and the AC state into `summary.md`, but the Dell

@@ -693,10 +693,11 @@ median of the 10 timed runs) gave old 655.5 ms (634.5-658.7), new 688.3 ms (+5.0
 655.5 ms (637-717); llama-bench 775.2 / 737.2 / 762.8 t/s (the probe's mean pulled down by two slow runs). So
 `LOAD_VEC_A=8` was the whole regression and nothing is left outside the GPU op times. The warmup graph is 985-1059 ms
 in all three builds (large q8_0 matmuls 3-6 ms instead of 1 ms): GPU time, not shader compile, which happens in the
-warmup and is not timed. The scripts use `-r 5` from now on. On Meteor
+warmup and is not timed. The scripts use `-r 5` from now on; llama-bench prints the mean, which one or two slow runs move, so builds are judged by the median of alternating rounds or of the perf logger GPU time per graph. On Meteor
 Lake these types run integer dot MMQ in prefill, so the change does not reach them there. lavapipe: MUL_MAT 109/109,
 MUL_MAT_ID 39/39 for IQ3_S / IQ3_XXS through `mul_mm.comp`; a scale error in the IQ3_S dequant fails 27/60 and 7/31, a
-factor 2 in IQ3_XXS 22/49 and 3/8 (0.75 instead of 0.5 in the IQ3_XXS scale stayed within the tolerance).
+factor 2 in IQ3_XXS 22/49 and 3/8 (0.75 instead of 0.5 in the IQ3_XXS scale passed: the quantizer puts the 4-bit scale at 9-15 for the test data,
+so the error is 0.25 / (s + 0.5) = 1.6-2.6% per block, NMSE about 3.5e-4 against the 5e-4 limit).
 
 The first build of the port aborted on Qwen3.6 and Gemma-4 with "no IQ grid table": upstream's epilogue fusion
 (#33412) creates matmul pipelines with extra bindings, and the fork told the grid-buffer MMVQ pipelines by their
