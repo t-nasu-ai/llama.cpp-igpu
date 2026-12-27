@@ -323,6 +323,8 @@ struct vk_pipeline_struct {
     std::atomic<bool> compiled {};
     // number of registers used, extracted from pipeline executable properties
     uint32_t register_count {};
+    // an IQ2/IQ3 MMVQ variant that reads the grid tables from the device grid buffer (one binding more)
+    bool iq_grid {};
 
     // The creation settings, so that codegen can create variants of the pipeline the same way.
     const char * shader_data {};

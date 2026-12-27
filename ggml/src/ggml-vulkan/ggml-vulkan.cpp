@@ -4610,9 +4610,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const char * name, size_t len, const char * data, const char * entry, uint32_t parameter_count,
             uint32_t push_constant_size, std::array<uint32_t, 3> wg_denoms, const std::vector<uint32_t> & specialization_constants,
             uint32_t align, bool disable_robustness, bool require_full_subgroups, uint32_t required_subgroup_size) {
+        // a grid buffer variant has one binding more (the IQ grid tables); upstream's bf16 shader has none
+        const uint32_t base_count = strstr(name, "_id_") ? mul_mat_vec_id_num_bindings : mul_mat_vec_num_bindings;
         ggml_vk_create_pipeline(device, pipelines[0], name, len, data, entry, parameter_count, push_constant_size, wg_denoms,
                                 specialization_constants, align, disable_robustness, require_full_subgroups, required_subgroup_size);
-        ggml_vk_create_pipeline(device, pipelines[1], shaders[1].name, shaders[1].len, shaders[1].data, entry, parameter_count,
+        pipelines[0]->iq_grid = parameter_count > base_count;
+        ggml_vk_create_pipeline(device, pipelines[1], shaders[1].name, shaders[1].len, shaders[1].data, entry, base_count,
                                 push_constant_size, wg_denoms, specialization_constants, align, disable_robustness,
                                 require_full_subgroups, required_subgroup_size);
     };
@@ -10071,6 +10074,8 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     vk_subbuffer d_F0 = d_D;
     vk_subbuffer d_F1 = d_D;
+    // the grid buffer binding comes right after the anchor's own (the epilogue's bindings follow it)
+    const bool iq_grid = dmmv->iq_grid;
     if (ctx->epilogue) {
         GGML_ASSERT(!swap_inputs);
         GGML_ASSERT(ctx->epilogue->anchor_pipeline == dmmv.get());
@@ -10117,7 +10122,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             fusion_flags, base_work_group_y,
             (uint32_t)ne02, (uint32_t)ne12, (uint32_t)r2, (uint32_t)r3,
         };
-        if (dmmv->parameter_count == 6) {
+        if (iq_grid) {
             // IQ2/IQ3 MMVQ grid buffer variant
             ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
                                       {
@@ -11856,6 +11861,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
 
     bool quantize_y;
     vk_pipeline dmmv = ggml_vk_mat_vec_pipeline(ctx, dst, false, quantize_y);
+    bool iq_grid = false;
     const ggml_type y_kernel_type = ggml_vk_mat_vec_y_type(src1, true);
     const bool y_needs_copy = !quantize_y && (!ggml_vk_dim01_contiguous(src1) || y_kernel_type != src1->type);
 
@@ -11913,6 +11919,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         if (quantize_y) {
             ggml_pipeline_request_descriptor_sets(ctx, to_q8_1, 1);
         }
+        iq_grid = dmmv->iq_grid;
         if (ctx->epilogue) {
             GGML_ASSERT(ctx->epilogue->anchor_pipeline == dmmv.get());
             dmmv = ctx->epilogue->pipeline;
@@ -12034,7 +12041,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
             fusion_flags,
             (uint32_t)nei0, (uint32_t)ne11, expert_i1, ids_offset + expert_i1 * nbi1
         };
-        if (dmmv->parameter_count == 7) {
+        if (iq_grid) {
             // IQ2/IQ3 MMVQ grid buffer variant
             ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
                 {
