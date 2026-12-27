@@ -11652,7 +11652,7 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
         const ggml_tensor * a = mm->src[0];
         if (ctx->device->integer_dot_signed &&
             ggml_vk_src1_prec_allows_q8(mm) &&
-            ggml_vk_should_use_mmvq(ctx->device, (uint32_t)a->ne[1], 1, (uint32_t)a->ne[0], a->type)) {
+            ggml_vk_should_use_mmvq(ctx->device, (uint32_t)a->ne[1], 1, (uint32_t)a->ne[0], a->type, mm->op == GGML_OP_MUL_MAT_ID)) {
             return false;
         }
         // Fused gate+up was slower for dense FFNs with n_ff > n_embd.
@@ -11672,6 +11672,16 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
     const ggml_tensor * ids = mm->src[2];
     const int64_t n_tok = ids->ne[1];
     const int64_t M = mm->ne[0];
+    // Intel: the kernel reads the weights like the fp16 mat-vec, so keep the down projection on MMVQ where the
+    // regular path takes it (Meteor Lake Qwen3-Coder Q2_K tg128 31.8 -> 8.8 t/s with the fusion).
+    // GGML_VK_MOE_FUSE_MMVQ=1 keeps upstream's choice.
+    static const bool moe_fuse_mmvq = getenv("GGML_VK_MOE_FUSE_MMVQ") != nullptr;
+    if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL && !moe_fuse_mmvq &&
+        ctx->device->integer_dot_signed && ggml_vk_src1_prec_allows_q8(mm) &&
+        ggml_vk_should_use_mmvq(ctx->device, (uint32_t)mm->src[0]->ne[1], (uint32_t)n_tok, (uint32_t)mm->src[0]->ne[0],
+                                mm->src[0]->type, true)) {
+        return false;
+    }
     if (ds.n_used != ids->ne[0] ||
         mm->src[1]->ne[1] != ds.n_used ||
         !ggml_vk_moe_dispatch_fits(ctx->device, ds.n_used, M, ds.n_used, 1) ||

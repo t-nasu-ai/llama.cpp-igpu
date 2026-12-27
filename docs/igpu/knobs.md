@@ -12,6 +12,8 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
 - `GGML_VK_MMVQ_WG`, `GGML_VK_MMVQ_ID_WG`: `subgroup` or `large`, same syntax
 - `GGML_VK_MMVQ_LANES`, `GGML_VK_MMVQ_ID_LANES`: lanes per row in the single-subgroup MMVQ shader, e.g. `iq3_s=4`
   (default: the whole subgroup works on one row, except IQ3_S and IQ4_NL MoE on Xe2 which use 8; `iq3_s=16` turns that off).
+- `GGML_VK_MOE_FUSE_MMVQ=1`: on Intel, use upstream's fused MoE down projection + expert sum (MOE_DOWN_SUM, #33745)
+  also where the regular path takes MMVQ (default: such a down projection stays on MMVQ).
   Needs subgroup shuffle; lanes x values per lane must be a multiple of 32, other values are ignored.
 - `GGML_VK_MMVQ_SG`: subgroup size for the MMVQ pipelines (Intel), e.g. `16`
 - `GGML_VK_MMVQ_DEBUG=1`: log once per shape whether a mat-vec took the MMVQ path and why
