@@ -142,7 +142,7 @@ Since then the fork itself is on upstream b13725 (3bc92c891). Against b1bb8a5f0,
 Five models each; the slower Meteor Lake gpt-oss rows (pp512 0.96x, tg32 at depth 16384 0.92x) were 1.00x and 1.02x
 in 4 more rounds. Lunar Lake Gemma-4 26B-A4B pp512 was 4% slower: its IQ3_S MoE gate_up matmul took 17% longer from upstream #34104
 (IQ3_S / IQ3_XXS dequant with `LOAD_VEC_A=8`). The fork builds them with 4 again, which brings that matmul back to the
-old time (pp512 +1.3%); about 3% stays, outside the GPU op times, not looked into further (lunar-lake.md). KLD against CPU logits on both GPUs within 1-2 standard errors of the runs without the fork's paths
+old time; with `-r 10` the GPU time per pp512 graph is the same as b1bb8a5f0 again (655.5 ms, upstream's 8: 688.3 ms; lunar-lake.md). KLD against CPU logits on both GPUs within 1-2 standard errors of the runs without the fork's paths
 (meteor-lake.md, lunar-lake.md).
 
 Changes since 2026-12-04:

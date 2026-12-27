@@ -687,9 +687,13 @@ pp512; gate_up per call, perf logger):
 | Gemma-4 IQ3_S gate_up, us per call | 7,394 | 8,679 | 7,305 |
 
 The fork now builds IQ3_S and IQ3_XXS with `LOAD_VEC_A=4` again: the gate_up matmul is back at the old time, the three
-models +1.2-1.3% against upstream's 8. Gemma-4 pp512 is still about 3% below b1bb8a5f0, although the gate_up matmul
-alone should give about 6% (40 ms of 690 ms per 512 tokens) and the perf logger totals of the new build were lower
-than the old ones (`next-ops.ps1`); the rest is outside the GPU op times and was not looked into further. On Meteor
+models +1.2-1.3% against upstream's 8 in these `-r 1` rounds. `-r 1` times the one run right after llama-bench's
+warmup, which moves by several percent: the same three builds with `-r 10` and the perf logger (GPU time per graph,
+median of the 10 timed runs) gave old 655.5 ms (634.5-658.7), new 688.3 ms (+5.0%; the gate_up alone is +38 ms), probe
+655.5 ms (637-717); llama-bench 775.2 / 737.2 / 762.8 t/s (the probe's mean pulled down by two slow runs). So
+`LOAD_VEC_A=8` was the whole regression and nothing is left outside the GPU op times. The warmup graph is 985-1059 ms
+in all three builds (large q8_0 matmuls 3-6 ms instead of 1 ms): GPU time, not shader compile, which happens in the
+warmup and is not timed. The scripts use `-r 5` from now on. On Meteor
 Lake these types run integer dot MMQ in prefill, so the change does not reach them there. lavapipe: MUL_MAT 109/109,
 MUL_MAT_ID 39/39 for IQ3_S / IQ3_XXS through `mul_mm.comp`; a scale error in the IQ3_S dequant fails 27/60 and 7/31, a
 factor 2 in IQ3_XXS 22/49 and 3/8 (0.75 instead of 0.5 in the IQ3_XXS scale stayed within the tolerance).
