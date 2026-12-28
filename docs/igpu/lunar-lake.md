@@ -699,6 +699,10 @@ MUL_MAT_ID 39/39 for IQ3_S / IQ3_XXS through `mul_mm.comp`; a scale error in the
 factor 2 in IQ3_XXS 22/49 and 3/8 (0.75 instead of 0.5 in the IQ3_XXS scale passed: the quantizer puts the 4-bit scale at 9-15 for the test data,
 so the error is 0.25 / (s + 0.5) = 1.6-2.6% per block, NMSE about 3.5e-4 against the 5e-4 limit).
 
+KLD of the prefill with `LOAD_VEC_A=4` (`lunar-kld-lv4.ps1`, 4fd2c2425, 20 chunks, -c 512, base CPU -ub 512; the text
+is the current docs, so the values differ a little from the earlier runs): Qwen3.6-35B-A3B UD-IQ3_S fork 0.0109 / fork
+off 0.0107 / CPU -ub 256 0.0103, UD-IQ2_XXS (IQ3_XXS tensors) 0.0114 / 0.0114 / 0.0113. No nan.
+
 The first build of the port aborted on Qwen3.6 and Gemma-4 with "no IQ grid table": upstream's epilogue fusion
 (#33412) creates matmul pipelines with extra bindings, and the fork told the grid-buffer MMVQ pipelines by their
 binding count. They now carry a flag; MUL_MAT_EPILOGUE tests for IQ2_XXS, IQ2_S, IQ3_S and IQ4_NL were added.
