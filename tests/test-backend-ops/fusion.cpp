@@ -2490,9 +2490,10 @@ struct test_mul_mat_id_fusion : public test_case {
     const uint32_t o; // number of outputs
     const bool mul;
     const bool skip; // set some ids to a negative value
+    const bool escale; // per-expert scale (src[3]) for any type
 
     std::string vars() override {
-        return VARS_TO_STR11(type_a, type_b, n_mats, n_used, b, m, n, k, o, mul, skip);
+        return VARS_TO_STR12(type_a, type_b, n_mats, n_used, b, m, n, k, o, mul, skip, escale);
     }
 
     double max_nmse_err() override {
@@ -2506,9 +2507,9 @@ struct test_mul_mat_id_fusion : public test_case {
 
     test_mul_mat_id_fusion(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
             int n_mats = 8, int n_used = 2, bool b = false,
-            int64_t m = 32, int64_t n = 32, int64_t k = 32, uint32_t o = 1, bool mul = false, bool skip = false)
+            int64_t m = 32, int64_t n = 32, int64_t k = 32, uint32_t o = 1, bool mul = false, bool skip = false, bool escale = false)
         : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), b(b),
-            m(m), n(n), k(k), o(o), mul(mul), skip(skip) {
+            m(m), n(n), k(k), o(o), mul(mul), skip(skip), escale(escale) {
             GGML_ASSERT(n_used <= n_mats);
         }
 
@@ -2528,7 +2529,7 @@ struct test_mul_mat_id_fusion : public test_case {
         ggml_set_name(b, "b");
 
         auto build_mul_mat_id = [&](ggml_tensor * a) {
-            ggml_tensor * s = ggml_needs_scale(type_a) ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats) : nullptr;
+            ggml_tensor * s = ggml_needs_scale(type_a) || escale ? ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_mats) : nullptr;
             return ggml_mul_mat_id_ext(ctx, a, b, ids, s, nullptr);
         };
 
@@ -4836,6 +4837,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
                 // test with mul after (ffn_moe_weighted)
                 test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1, true));
             }
+        }
+    }
+    // the MUL with the router weights in the matmul store (mul_mm.comp), also with skipped slots
+    for (int bs : {64, 512}) {
+        for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S}) {
+            test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true));
+            test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true, true));
+            // with a per-expert scale (Gemma-4 down projection)
+            test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true, false, true));
+            test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true, true, true));
         }
     }
     for (int k : {1, 10, 40}) {

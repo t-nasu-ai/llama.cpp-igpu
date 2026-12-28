@@ -191,6 +191,62 @@ alternating rounds, new / old (`LLAMA_GPT_OSS_DOWN_F16ACC=1`):
 Meteor Lake (no cooperative matrix) gives identical results, so its matmuls do not change; the t/s differences
 there are run-to-run noise. The nan probe finds nothing non-finite with the fix.
 
+### MoE prefill: narrow MUL_MAT_ID tiles (tried, not changed) and the router weights in the matmul store
+
+MoE prefill on Lunar Lake runs the f16 XMX matmul (`mul_mm.comp`, coopmat1, dequant into shared memory). The Intel
+MUL_MAT_ID tile is 128 x 128 with 512 threads (16 subgroups). At pp512 the average expert of Qwen3.6-35B-A3B gets
+512 * 8 / 256 = 16 rows, so most of the 128 columns are empty: warps past the rows an expert has skip the coopmat
+multiplies (`warp_c < required_warp_c`) but all 512 threads still load and dequantize A, and the empty warps wait at
+the barriers.
+
+A: narrow tiles 128 x 32 (WM = 8, one Xe2 coopmat M = 8 per warp) and 128 x 64 (WM = 16), 512 threads, chosen by env,
+and an automatic choice by rows per expert (32 / 64 / 128). test-backend-ops MUL_MAT_ID 1753/1753 on Lunar Lake for
+every tile; on lavapipe a deliberate error in the BN = 32 (BN = 64) shader failed 30 (22) more cases with that tile.
+`lunar-moe-pp.ps1`, 9583923fa, perf logger medians of 20 timed graphs (`-r 10`, alternating), GPU ms per graph against
+the current tile:
+
+| model | tile 32 | tile 64 | auto |
+|---|---|---|---|
+| Qwen3.6-35B-A3B UD-IQ3_S pp512 | 1.107x | 1.009x | 1.091x |
+| Qwen3.6-35B-A3B UD-IQ3_S pp1024 | 1.112x | 1.010x | 1.110x |
+| Gemma-4 26B-A4B UD-IQ4_NL pp512 | 1.249x | 1.065x | 1.250x |
+| Gemma-4 26B-A4B UD-IQ4_NL pp1024 | 1.261x | 1.053x | 1.050x |
+
+Slower everywhere, also where the average expert has 16 rows: Qwen iq3_s down 3,253 -> 4,118 us per call with tile 32,
+Gemma-4 iq3_s gate_up 6,855 -> 10,664 us. Likely (not checked): experts with more than 32 rows need more tiles, each
+dequantizes the same A rows again, and with WM = 8 each MMA loads more fragments per multiply. The empty columns cost
+less than the A loads they share. Not committed.
+
+B: the MUL with the router weights after the down projection (`ffn_moe_weighted`) runs in the store of the matmul:
+`dst = acc * w[slot, token]` (MUL_MAT_ID_MUL, only for the f16/f32 activation path of `mul_mm.comp`; MMQ, coopmat2 and
+the mat-vec path are unchanged). Upstream fuses this MUL only into the mat-vec path; no PR for the matmul path. Gemma-4
+has a per-expert scale on the down projection (src[3]); it ran as a separate pass inside the MUL_MAT_ID time. With
+the fusion a scratch copy holds the router weights and the scale of each (slot, token), and the store computes
+`(acc * scale) * w` as the two unfused ops do, so the output is the same to the bit. gpt-oss is not fused (ADD_ID
+bias between the matmul and the MUL). `GGML_VK_NO_MOE_W_FUSE=1` turns it off. `lunar-moe-w.ps1`, perf logger medians
+of 20 timed graphs, alternating, GPU ms per graph on / off:
+
+| model | pp512 | pp1024 | per call off -> on |
+|---|---|---|---|
+| Gemma-4 26B-A4B UD-IQ4_NL (f892e33df) | 568.1 / 618.0 (0.919x) | 1,025.6 / 1,142.9 (0.897x) | MUL 868 -> 129 us; iq4_nl down 4,866 -> 4,179 us (scale pass gone) |
+| Qwen3.6-35B-A3B UD-IQ3_S (cf714ba9e) | 748.4 / 807.4 (0.927x) | 1,319.6 / 1,374.8 (0.960x) | MUL 550 -> 217 us |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL (cf714ba9e) | 603.3 / 635.4 (0.950x) | 996.7 / 1,020.6 (0.977x) | MUL 617 us -> no MUL left |
+| gpt-oss-20b UD-Q4_K_XL (cf714ba9e) | 1.277x (*) | 0.998x | not fused |
+
+(*) all 20 graphs of the second "on" round took about 830 ms, a GPU state artifact; nothing changes for gpt-oss.
+The remaining MUL time in Qwen and Gemma-4 is the shared expert and other MULs. cf714ba9e differs from f892e33df
+only for models with a per-expert scale (Gemma-4).
+
+KLD of the prefill (`-c 512 -ub 512 -fa 1`, 20 chunks of README-igpu.md) against the CPU logits (`-ngl 0
+--no-op-offload`), on / off: Qwen3.6 0.010868 / 0.010868, Qwen3-Coder 0.005664 / 0.005664, gpt-oss 0.007131 /
+0.007131 (bit identical; CPU `-ub 256` against `-ub 512`: 0.010280, 0.006052, 0). Gemma-4 26B-A4B it reacts to any
+rounding change on this raw text by about 0.2 (mtp-kld.md), so it is checked against the Vulkan run without the
+fusion: 0 (same top 100%) with f892e33df. cf714ba9e scaled the weights by the per-expert scale first, `acc * (w *
+scale)`, and gave 0.241 (same top 87.6%); `-ub 128` / `256` against `512` without the fusion give 0 on Vulkan, so they
+are no rounding control. test-backend-ops MUL_MAT_ID 1753/1753, MUL_MAT_ID_FUSION 30/30 on Lunar Lake on and off; on
+lavapipe MUL_MAT_ID_FUSION 24/24 fused, unfused and without coopmat, and the new cases fail with a deliberate error
+(router weight ignored: 4/16; scale pass skipped: 0/8 with a per-expert scale).
+
 ## Token generation, Lunar Lake
 
 Intel Core Ultra (Lunar Lake), Arc 140V, LPDDR5X, Windows, `llama-bench -p 0 -n 128 -r 3`.

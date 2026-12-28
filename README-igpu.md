@@ -59,6 +59,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Token generation, Xe-LPG and Xe2, MXFP4 MoE (gpt-oss) | the mat-vec reads one 17-byte block per lane as 5 aligned words (shifted) instead of single bytes, and decodes the E2M1 codes with integer arithmetic instead of a shared-memory table; 48 -> 59 GB/s, gpt-oss-20b tg128 +21%. Also on Xe2: tg128 +15%. `GGML_VK_MXFP4_MMVQ_WORD=0` turns it off | measured on Meteor Lake and Lunar Lake |
 | Prefill, Xe2 (f16 XMX matmul), IQ3_S / IQ3_XXS | upstream #34104 dequantizes 8 values per load (`LOAD_VEC_A=8`); the fork builds these two types with 4 again. Gemma-4 26B-A4B IQ3_S MoE gate_up per call 8,679 -> 7,305 us (b1bb8a5f0: 7,394), pp512 +1.3%, Qwen3.6 UD-IQ3_S and UD-IQ2_XXS +1.2-1.3%. Meteor Lake runs MMQ for them | measured on Lunar Lake |
 | Token generation, MoE models, Intel | upstream fuses the MoE down projection with the expert sum (MOE_DOWN_SUM, #33745), a kernel without integer dot; where MMVQ would run the down projection the fusion is skipped (Meteor Lake tg128, plain port -> skipped: Qwen3-Coder-30B-A3B 8.8 -> 31.9, gpt-oss-20b 19.7 -> 27.2 t/s, two sessions). `GGML_VK_MOE_FUSE_MMVQ=1` keeps the fusion | measured on Meteor Lake |
+| Prefill, MoE, Xe2 (f16 XMX matmul) | the MUL with the router weights after the MoE down projection runs in the store of the MUL_MAT_ID matmul (`mul_mm.comp`; upstream fuses it only into the mat-vec path), also with Gemma-4's per-expert scale, which then needs no separate pass; same result to the bit. GPU time per graph Gemma-4 26B-A4B pp512 / pp1024 -8% / -10%, Qwen3.6-35B-A3B -7% / -4%, Qwen3-Coder-30B-A3B -5% / -2%; gpt-oss not fused (ADD_ID in between). `GGML_VK_NO_MOE_W_FUSE=1` turns it off | measured on Lunar Lake |
 | Token generation, MMVQ | optional lane split: several rows per subgroup, a few lanes per row (`GGML_VK_MMVQ_LANES`); on by default only for IQ3_S MoE on Xe2 (8 lanes per row) | measured on Lunar Lake |
 
 Upstream already has integer dot MMQ for Q2_K..Q6_K, Q4_0/Q4_1/Q5_x/Q8_0, IQ1_S/IQ1_M, IQ2_XXS/IQ2_XS/IQ2_S, IQ3_S, IQ4_XS and MXFP4.
@@ -145,6 +146,11 @@ in 4 more rounds. Lunar Lake Gemma-4 26B-A4B pp512 was 4% slower: its IQ3_S MoE 
 (IQ3_S / IQ3_XXS dequant with `LOAD_VEC_A=8`). The fork builds them with 4 again, which brings that matmul back to the
 old time; with `-r 10` the GPU time per pp512 graph is the same as b1bb8a5f0 again (655.5 ms, upstream's 8: 688.3 ms; lunar-lake.md). KLD against CPU logits on both GPUs within 1-2 standard errors of the runs without the fork's paths
 (meteor-lake.md, lunar-lake.md).
+
+Since the release igpu-b13899-075a068, Lunar Lake: the router-weight MUL runs in the MoE matmul store (lunar-lake.md),
+perf logger GPU ms per graph, alternating: Gemma-4 26B-A4B UD-IQ4_NL pp512 618.0 -> 568.1 (0.919x), pp1024 1,142.9 ->
+1,025.6 (0.897x); Qwen3.6-35B-A3B UD-IQ3_S 0.927x, 0.960x; Qwen3-Coder-30B-A3B 0.950x, 0.977x; gpt-oss unchanged.
+KLD against the run without it 0 (bit identical) for all four. Meteor Lake runs MMQ for these matmuls (unchanged).
 
 Changes since 2026-12-04:
 
