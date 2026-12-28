@@ -4838,6 +4838,13 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             }
         }
     }
+    // the MUL with the router weights in the matmul store (mul_mm.comp), also with skipped slots
+    for (int bs : {64, 512}) {
+        for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S}) {
+            test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true));
+            test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true, true));
+        }
+    }
     for (int k : {1, 10, 40}) {
         test_cases.emplace_back(new test_top_k_inf({4096, 2, 1, 1}, k));
         test_cases.emplace_back(new test_top_k_inf({248320, 1, 1, 1}, k));

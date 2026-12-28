@@ -3604,6 +3604,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     vk_matmul_pipeline_pair pair{};
                     pair.align = tc.align;
                     pair.narrow_n_max = tc.narrow_n_max;
+                    pair.id_rows_max = tc.id_rows_max;
                     if (!key.stream_k) {
                         pair.unaligned = std::make_shared<vk_pipeline_struct>();
                     }
@@ -3670,7 +3671,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             enabled[2] = is_id ? device->mul_mat_id_l[type] : device->mul_mat_l[type];
         }
         for (size_t i = 0; i < configs.size(); i++) {
-            if (configs[i].narrow_n_max != 0 || (i < 3 && enabled[i])) result.push_back(configs[i]);
+            if (configs[i].narrow_n_max != 0 || (configs[i].id_rows_max != 0 && is_id) || (i < 3 && enabled[i])) result.push_back(configs[i]);
         }
         return result;
     };
@@ -3938,6 +3939,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
         if (cm1_pin) {
             tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
+            // fewer columns for few rows per expert, still 16 subgroups: 128 x 32 (WM 8) and 128 x 64 (WM 16)
+            for (const uint32_t bn : { 32u, 64u }) {
+                const uint32_t wm = bn == 32 ? 8 : 16;
+                if (wm % device->coopmat_m == 0 && 32 % device->coopmat_n == 0) {
+                    vk_tile_config t = { { 512, 128, bn, 32, wm, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, bn, 1 }, 32 };
+                    t.id_rows_max = bn;
+                    tc_mmq_id.push_back(t);
+                }
+            }
         }
 
         auto cm1_create = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
@@ -4455,13 +4465,31 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 if (configs[i].narrow_n_max != 0 && n <= configs[i].narrow_n_max) return i;
             }
             uint32_t last = (uint32_t)configs.size() - 1;
-            while (last > 0 && configs[last].narrow_n_max != 0) --last;
+            while (last > 0 && (configs[last].narrow_n_max != 0 || configs[last].id_rows_max != 0)) --last;
             if (last == 0 || m <= 32 || n <= 32) return 0;
             if (last == 1) return 1;
             if (m <= 64 || n <= 64) return 1;
             return last;
         };
         device->matmul_id_tile_selector = device->matmul_tile_selector;
+        // Intel coopmat1 MoE: 128 x 32 / 128 x 64 tiles by rows per expert (GGML_VK_XE2_MOE_TILE: auto, 32, 64, 128)
+        static const char * moe_tile_env = getenv("GGML_VK_XE2_MOE_TILE");
+        const uint32_t moe_tile = !moe_tile_env ? 128u : strcmp(moe_tile_env, "auto") == 0 ? 0u : (uint32_t) atoi(moe_tile_env);
+        if (moe_tile != 128) {
+            device->matmul_id_tile_selector = [selector = device->matmul_id_tile_selector, moe_tile](ggml_type type_b, uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
+                                                                                                    const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
+                const uint32_t idx = selector(type_b, m, n, rows_per_expert, shader_core_count, configs);
+                if (rows_per_expert == 0) return idx;
+                // only replaces a wider tile: the smallest id tile that holds the rows of an average expert
+                uint32_t best = idx;
+                for (uint32_t i = 0; i < configs.size(); ++i) {
+                    const uint32_t r = configs[i].id_rows_max;
+                    if (r == 0 || r >= configs[best].unaligned->wg_denoms[1]) continue;
+                    if (moe_tile != 0 ? r == moe_tile : rows_per_expert <= r) best = i;
+                }
+                return best;
+            };
+        }
         if (cm1_int_xe2) {
             device->matmul_tile_selector = [selector = device->matmul_tile_selector](ggml_type type_b, uint32_t m, uint32_t n, uint32_t rows_per_expert, uint32_t shader_core_count,
                                                                                      const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
@@ -8772,14 +8800,16 @@ static void ggml_vk_matmul_id(
         uint32_t batch_stride_a, uint32_t batch_stride_b, uint32_t batch_stride_d,
         uint32_t n_as, uint32_t nei0, uint32_t nei1, uint32_t nbi1, uint32_t ne11,
         uint32_t row_ids_offset, uint32_t max_tiles,
-        ggml_type dst_type, const vk_matmul_scale & scale, const vk_matmul_fp8_args & fp8) {
+        ggml_type dst_type, const vk_matmul_scale & scale, const vk_matmul_fp8_args & fp8,
+        const vk_subbuffer * moe_w = nullptr, uint32_t moe_w_s1 = 0, uint32_t moe_w_s2 = 0) {
     VK_LOG_DEBUG("ggml_vk_matmul_id(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), ids: (" << ids.buffer->buffer << ", " << ids.offset << ", " << ids.size << "), expert_count: (" << expert_count_buf.buffer->buffer << ", " << expert_count_buf.offset << ", " << expert_count_buf.size << "), " <<
         "m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", " <<
         "batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", " <<
         "n_as: " << n_as << ", nei0: " << nei0 << ", nei1: " << nei1 << ", nbi1: " << nbi1 << ", ne11: " << ne11 << ")");
     const vk_mat_mat_id_push_constants pc = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d,
                                               nei0, nei1, nbi1, ne11, n_as, row_ids_offset,
-                                              scale.per_expert, scale.ne0, fp8.stride_a_k, fp8.stride_scale, fp8.stride_scale_expert, fp8.a_index_size };
+                                              scale.per_expert, scale.ne0, fp8.stride_a_k, fp8.stride_scale, fp8.stride_scale_expert, fp8.a_index_size,
+                                              moe_w ? 1u : 0u, moe_w_s1, moe_w_s2 };
     const uint32_t tiles_y = std::min(max_tiles, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
     const std::array<uint32_t, 3> elements = { m, tiles_y * pipeline->wg_denoms[1], uint32_t(CEIL_DIV(max_tiles, tiles_y)) };
     // the bf16-dst ID pipelines carry one extra weight-scale descriptor, see ggml_vk_matmul
@@ -8787,7 +8817,8 @@ static void ggml_vk_matmul_id(
     if (dst_type == GGML_TYPE_BF16) {
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, ids, expert_count_buf, scale_sb }, pc, elements);
     } else {
-        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, fp8.weight_scale.buffer ? fp8.weight_scale : ids, expert_count_buf }, pc, elements);
+        // binding 3 is free in the f32 mul_mm.comp ID shader: fp8 weight scale or the fused router weights
+        ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, moe_w ? *moe_w : fp8.weight_scale.buffer ? fp8.weight_scale : ids, expert_count_buf }, pc, elements);
     }
 }
 
@@ -10908,7 +10939,9 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     }
 }
 
-static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+// out: the tensor written (a fused MUL), moe_w: the router weights it multiplies by (mul_mm.comp only)
+static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+                                     const ggml_tensor * out = nullptr, const ggml_tensor * moe_w = nullptr) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
     std::cerr << "), (" << ids << ", name=" << ids->name << ", type=" << ids->type << ", ne0=" << ids->ne[0] << ", ne1=" << ids->ne[1] << ", ne2=" << ids->ne[2] << ", ne3=" << ids->ne[3] << ", nb0=" << ids->nb[0] << ", nb1=" << ids->nb[1] << ", nb2=" << ids->nb[2] << ", nb3=" << ids->nb[3];
@@ -10939,7 +10972,10 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     const uint64_t n_as = ne02;
 
-    ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)dst->buffer->context;
+    if (!out) {
+        out = dst;
+    }
+    ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)out->buffer->context;
     ggml_backend_vk_buffer_context * src0_buf_ctx = (ggml_backend_vk_buffer_context *)src0->buffer->context;
     ggml_backend_vk_buffer_context * src1_buf_ctx = (ggml_backend_vk_buffer_context *)src1->buffer->context;
 
@@ -11162,8 +11198,16 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     }
 
     vk_buffer d_D = dst_buf_ctx->dev_buffer;
-    const uint64_t d_buf_offset = vk_tensor_offset(dst) + dst->view_offs;
+    const uint64_t d_buf_offset = vk_tensor_offset(out) + out->view_offs;
     GGML_ASSERT(d_D != nullptr);
+    // the router weights are applied by the mul_mm.comp store only
+    GGML_ASSERT(!moe_w || (!quantize_y && !use_w8 && !ctx->device->coopmat2));
+    vk_subbuffer moe_w_sb;
+    if (moe_w) {
+        moe_w_sb = ggml_vk_tensor_subbuffer(ctx, moe_w);
+    }
+    const uint32_t moe_w_s1 = moe_w ? (uint32_t)(moe_w->nb[1] / sizeof(float)) : 0;
+    const uint32_t moe_w_s2 = moe_w ? (uint32_t)(moe_w->nb[2] / sizeof(float)) : 0;
     vk_buffer d_X;
     uint64_t x_buf_offset = 0;
     vk_buffer d_Y;
@@ -11354,7 +11398,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         ne01, ne21, ne10, quantize_y_fp8 ? src0->nb[1] / fp8_a_index_size : ne10, stride_b_y, ne01,
         stride_batch_x, stride_batch_y, ne20*ne21,
         n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), quantize_y_fp8 ? fp8_cols : ne11, row_ids_offset, max_tiles,
-        dst->type, scale_info, fp8
+        dst->type, scale_info, fp8, moe_w ? &moe_w_sb : nullptr, moe_w_s1, moe_w_s2
     );  // NOLINT
     }
 
@@ -12108,6 +12152,31 @@ bool ggml_vk_use_mul_mat_vec_id(const ggml_backend_vk_context * ctx, const struc
     return ggml_vk_use_mul_mat_vec_id(ctx->device, cgraph->nodes[node_idx]);
 }
 
+// MUL_MAT_ID in mul_mm.comp followed by the MUL with the router weights [1, n_used, n_tokens]: the store multiplies
+static bool ggml_vk_mmid_mm_mul_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * mmid, const ggml_tensor * mul) {
+    static const bool off = getenv("GGML_VK_NO_MOE_W_FUSE") != nullptr;
+    const ggml_tensor * src0 = mmid->src[0];
+    const ggml_tensor * src1 = mmid->src[1];
+    const ggml_tensor * w = mul->src[1];
+    if (off || ctx->device->coopmat2 || mul->src[0] != mmid || mmid->src[3] != nullptr || ggml_vk_use_mul_mat_vec_id(ctx->device, mmid)) {
+        return false;
+    }
+    if (mmid->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_are_same_shape(mmid, mul) || !ggml_are_same_stride(mmid, mul) || !ggml_is_contiguous(mmid) ||
+        w->ne[0] != 1 || w->ne[1] != mmid->ne[1] || w->ne[2] != mmid->ne[2] || w->ne[3] != 1 || get_misalign_bytes(ctx, w) != 0) {
+        return false;
+    }
+    // the B type of ggml_vk_mul_mat_id_q_f16: MMQ (q8_1) has no router weights
+    ggml_backend_vk_context * c = const_cast<ggml_backend_vk_context *>(ctx);
+    const ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
+    const bool prefer_f16_b = ctx->device->coopmat_support && ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ggml_is_quantized(src0->type);
+    const ggml_type quantize_type = ggml_vk_can_use_mmq(ctx->device, mmid) ? GGML_TYPE_Q8_1 : GGML_TYPE_COUNT;
+    const ggml_type y_type = ggml_vk_mul_mat_b_type(c, src0->type, src1, f16_type, mmid->type, ggml_prec_get_acc(mmid), true, quantize_type, prefer_f16_b);
+    return y_type != GGML_TYPE_Q8_1 && y_type != GGML_TYPE_F8_E4M3;
+}
+
 void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     ggml_tensor * dst = cgraph->nodes[node_idx];
     ggml_tensor * src0 = dst->src[0];
@@ -12118,6 +12187,10 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
     if (ggml_vk_use_mul_mat_vec_id(ctx, cgraph, node_idx)) {
         ggml_vk_mul_mat_vec_id_q_f16(ctx, subctx, cgraph, node_idx);
         folded = ggml_vk_mat_vec_folds_weight_scale(dst->src[3]);
+    } else if (ctx->num_additional_fused_ops == 1 && ctx->fused_moe == VK_MOE_NONE && cgraph->nodes[node_idx + 1]->op == GGML_OP_MUL) {
+        // MUL_MAT_ID_MUL in the matmul (ggml_vk_mmid_mm_mul_ok)
+        const ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+        folded = ggml_vk_mul_mat_id_q_f16(ctx, subctx, src0, src1, src2, dst, mul, mul->src[1]);
     } else {
         folded = ggml_vk_mul_mat_id_q_f16(ctx, subctx, src0, src1, src2, dst);
     }
@@ -19325,6 +19398,9 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         const ggml_tensor *mmid = cgraph->nodes[node_idx];
         const ggml_tensor *mul = cgraph->nodes[node_idx + 1];
 
+        if (!ggml_vk_use_mul_mat_vec_id(ctx, cgraph, node_idx)) {
+            return ggml_vk_mmid_mm_mul_ok(ctx, mmid, mul);
+        }
         if (!mmid_mul_ok(mmid, mul)) {
             return false;
         }
