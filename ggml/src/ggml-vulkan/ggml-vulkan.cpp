@@ -8773,7 +8773,7 @@ static void ggml_vk_matmul_id(
         uint32_t n_as, uint32_t nei0, uint32_t nei1, uint32_t nbi1, uint32_t ne11,
         uint32_t row_ids_offset, uint32_t max_tiles,
         ggml_type dst_type, const vk_matmul_scale & scale, const vk_matmul_fp8_args & fp8,
-        const vk_subbuffer * moe_w = nullptr, uint32_t moe_w_s1 = 0, uint32_t moe_w_s2 = 0) {
+        const vk_subbuffer * moe_w = nullptr, uint32_t moe_w_s1 = 0, uint32_t moe_w_s2 = 0, uint32_t moe_s_off = 0) {
     VK_LOG_DEBUG("ggml_vk_matmul_id(a: (" << a.buffer->buffer << ", " << a.offset << ", " << a.size << "), b: (" << b.buffer->buffer << ", " << b.offset << ", " << b.size << "), d: (" << d.buffer->buffer << ", " << d.offset << ", " << d.size << "), ids: (" << ids.buffer->buffer << ", " << ids.offset << ", " << ids.size << "), expert_count: (" << expert_count_buf.buffer->buffer << ", " << expert_count_buf.offset << ", " << expert_count_buf.size << "), " <<
         "m: " << m << ", n: " << n << ", k: " << k << ", stride_a: " << stride_a << ", stride_b: " << stride_b << ", stride_d: " << stride_d << ", " <<
         "batch_stride_a: " << batch_stride_a << ", batch_stride_b: " << batch_stride_b << ", batch_stride_d: " << batch_stride_d << ", " <<
@@ -8781,7 +8781,7 @@ static void ggml_vk_matmul_id(
     const vk_mat_mat_id_push_constants pc = { m, n, k, stride_a, stride_b, stride_d, batch_stride_a, batch_stride_b, batch_stride_d,
                                               nei0, nei1, nbi1, ne11, n_as, row_ids_offset,
                                               scale.per_expert, scale.ne0, fp8.stride_a_k, fp8.stride_scale, fp8.stride_scale_expert, fp8.a_index_size,
-                                              moe_w ? 1u : 0u, moe_w_s1, moe_w_s2 };
+                                              moe_w ? 1u : 0u, moe_w_s1, moe_w_s2, moe_s_off };
     const uint32_t tiles_y = std::min(max_tiles, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
     const std::array<uint32_t, 3> elements = { m, tiles_y * pipeline->wg_denoms[1], uint32_t(CEIL_DIV(max_tiles, tiles_y)) };
     // the bf16-dst ID pipelines carry one extra weight-scale descriptor, see ggml_vk_matmul
@@ -11132,10 +11132,11 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     vk_pipeline count_experts = dst->type == GGML_TYPE_BF16 ? ctx->device->pipeline_count_experts_bf16 : ctx->device->pipeline_count_experts;
 
     const size_t expert_data_size = sizeof(uint32_t) * row_map_words;
-    // a per-expert scale (src[3]) with fused router weights: the weights are scaled in a copy behind the row map
+    // a per-expert scale (src[3]) with fused router weights: behind the row map a copy of the weights, then the scale of
+    // each (slot, token); the store rounds as the unfused ops, (acc * scale) * weight
     const ggml_tensor * moe_s = moe_w ? dst->src[3] : nullptr;
     const size_t moe_w_off = moe_s ? ROUNDUP_POW2(expert_data_size, (size_t)ctx->device->properties.limits.minStorageBufferOffsetAlignment) : 0;
-    const size_t moe_w_sz  = moe_s ? ggml_nbytes(moe_w) : 0;
+    const size_t moe_w_sz  = moe_s ? 2 * ggml_nbytes(moe_w) : 0;
 
     {
         if (
@@ -11236,11 +11237,13 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         ggml_vk_sync_buffers(ctx, subctx);
     }
     if (moe_s) {
-        // w * scale[expert] in the copy, read by the matmul store
+        // the weights, then 1.0 scaled by scale[expert]
+        const size_t w_sz = moe_w_sz / 2;
         vk_subbuffer w_src = ggml_vk_tensor_subbuffer(ctx, moe_w);
-        ggml_vk_buffer_copy_async(subctx, ctx->prealloc_split_k, moe_w_off, w_src.buffer, w_src.offset, moe_w_sz);
+        ggml_vk_buffer_copy_async(subctx, ctx->prealloc_split_k, moe_w_off, w_src.buffer, w_src.offset, w_sz);
+        subctx->s->buffer->buf.fillBuffer(ctx->prealloc_split_k->buffer, moe_w_off + w_sz, w_sz, 0x3f800000u);
         ggml_vk_sync_buffers(ctx, subctx);
-        ggml_vk_mul_mat_scale(ctx, subctx, dst, {}, 0, moe_w, moe_w_sb);
+        ggml_vk_mul_mat_scale(ctx, subctx, dst, {}, 0, moe_w, vk_subbuffer{ ctx->prealloc_split_k, moe_w_off + w_sz, w_sz });
     }
     {
         // this also zeroes the dst rows of the skipped slots (negative ids)
@@ -11386,7 +11389,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         ne01, ne21, ne10, quantize_y_fp8 ? src0->nb[1] / fp8_a_index_size : ne10, stride_b_y, ne01,
         stride_batch_x, stride_batch_y, ne20*ne21,
         n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), quantize_y_fp8 ? fp8_cols : ne11, row_ids_offset, max_tiles,
-        dst->type, scale_info, fp8, moe_w ? &moe_w_sb : nullptr, moe_w_s1, moe_w_s2
+        dst->type, scale_info, fp8, moe_w ? &moe_w_sb : nullptr, moe_w_s1, moe_w_s2, moe_s ? (uint32_t)ggml_nelements(moe_w) : 0
     );  // NOLINT
     }
 
