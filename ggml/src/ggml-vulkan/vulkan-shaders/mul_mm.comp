@@ -122,8 +122,6 @@ layout (binding = 3) writeonly buffer S {float data_s[];};
 
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
-// fused MoE epilogue (p.moe_w != 0): router weights of a MUL, per-expert scale, ADD_ID bias; bound in place of the ids
-layout (binding = 3) readonly buffer MOE_W {float data_moe_w[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
 #if defined(DATA_D_BF16)
 layout (binding = 5) readonly buffer SCALE {float data_scale[];};
@@ -243,25 +241,7 @@ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 
 #include "mul_mm_id_funcs.glsl"
 #ifdef MUL_MAT_ID
-// fused MoE epilogue, row_idx: (slot, token), row: output row, expert: the tile's expert
-float apply_moe_w(const float v, const u16vec2 row_idx, const uint row, const uint expert) {
-    if (p.moe_w == 0) {
-        return v;
-    }
-    // bit 0: router weight, bit 1: bias; precise keeps the order of the unfused ops ((acc * scale + bias) * w)
-    const uint i = row_idx.x * p.moe_w_s1 + row_idx.y * p.moe_w_s2;
-    precise float r = v;
-    if (p.moe_s_off != 0) {
-        r = r * data_moe_w[p.moe_s_off + i];
-    }
-    if ((p.moe_w & 2) != 0) {
-        r = r + data_moe_w[p.moe_b_off + expert * p.moe_b_s1 + row];
-    }
-    if ((p.moe_w & 1) != 0) {
-        r = r * data_moe_w[i];
-    }
-    return r;
-}
+#include "mul_mm_id_epi.glsl"
 #endif
 #include "mul_mm_funcs.glsl"
 
