@@ -2491,9 +2491,10 @@ struct test_mul_mat_id_fusion : public test_case {
     const bool mul;
     const bool skip; // set some ids to a negative value
     const bool escale; // per-expert scale (src[3]) for any type
+    const bool bias;   // per-expert bias (ADD_ID) before the MUL, as in gpt-oss
 
     std::string vars() override {
-        return VARS_TO_STR12(type_a, type_b, n_mats, n_used, b, m, n, k, o, mul, skip, escale);
+        return VARS_TO_STR13(type_a, type_b, n_mats, n_used, b, m, n, k, o, mul, skip, escale, bias);
     }
 
     double max_nmse_err() override {
@@ -2507,10 +2508,11 @@ struct test_mul_mat_id_fusion : public test_case {
 
     test_mul_mat_id_fusion(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
             int n_mats = 8, int n_used = 2, bool b = false,
-            int64_t m = 32, int64_t n = 32, int64_t k = 32, uint32_t o = 1, bool mul = false, bool skip = false, bool escale = false)
+            int64_t m = 32, int64_t n = 32, int64_t k = 32, uint32_t o = 1, bool mul = false, bool skip = false, bool escale = false, bool bias = false)
         : type_a(type_a), type_b(type_b), n_mats(n_mats), n_used(n_used), b(b),
-            m(m), n(n), k(k), o(o), mul(mul), skip(skip), escale(escale) {
+            m(m), n(n), k(k), o(o), mul(mul), skip(skip), escale(escale), bias(bias) {
             GGML_ASSERT(n_used <= n_mats);
+            GGML_ASSERT(!bias || (!skip && o == 1));
         }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -2535,6 +2537,9 @@ struct test_mul_mat_id_fusion : public test_case {
 
         ggml_tensor * out = build_mul_mat_id(as);
         ggml_set_name(out, "out");
+        if (bias) {
+            out = ggml_add_id(ctx, out, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, m, n_mats), ids);
+        }
 
         for (uint32_t i = 1; i < o; ++i) {
             ggml_tensor * a2 = ggml_new_tensor_3d(ctx, type_a, k, m, n_mats);
@@ -4844,10 +4849,16 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         for (ggml_type type_a : {GGML_TYPE_IQ4_NL, GGML_TYPE_IQ3_S}) {
             test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true));
             test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true, true));
+            // the ADD_ID bias alone (gpt-oss gate / up) and before the MUL (gpt-oss down)
+            test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, false, false, false, true));
+            test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true, false, false, true));
             // with a per-expert scale (Gemma-4 down projection)
             test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true, false, true));
             test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true, true, true));
         }
+        // gpt-oss shapes: 32 experts, 4 used, k = 2880
+        test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 4, false, 768, bs, 2880, 1, false, false, false, true));
+        test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 4, false, 768, bs, 2880, 1, true, false, false, true));
     }
     for (int k : {1, 10, 40}) {
         test_cases.emplace_back(new test_top_k_inf({4096, 2, 1, 1}, k));
