@@ -122,7 +122,7 @@ layout (binding = 3) writeonly buffer S {float data_s[];};
 
 #ifdef MUL_MAT_ID
 layout (binding = 3) readonly buffer IDS {int data_ids[];};
-// router weights of a fused MUL (p.moe_w != 0), bound in place of the ids
+// fused MoE epilogue (p.moe_w != 0): router weights of a MUL, per-expert scale, ADD_ID bias; bound in place of the ids
 layout (binding = 3) readonly buffer MOE_W {float data_moe_w[];};
 layout (binding = 4) readonly buffer RowMap {uint data_row_map[];};
 #if defined(DATA_D_BF16)
@@ -164,6 +164,8 @@ layout (push_constant) uniform parameter
     uint moe_w_s1;
     uint moe_w_s2;
     uint moe_s_off;
+    uint moe_b_off;
+    uint moe_b_s1;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -241,15 +243,23 @@ shared ACC_TYPE coopmat_stage[TM * TN * NUM_WARPS];
 
 #include "mul_mm_id_funcs.glsl"
 #ifdef MUL_MAT_ID
-// router weight of a fused MUL, row_idx: (slot, token); a per-expert scale first, rounded as the unfused ops
-float apply_moe_w(const float v, const u16vec2 row_idx) {
+// fused MoE epilogue, row_idx: (slot, token), row: output row, expert: the tile's expert
+float apply_moe_w(const float v, const u16vec2 row_idx, const uint row, const uint expert) {
     if (p.moe_w == 0) {
         return v;
     }
+    // bit 0: router weight, bit 1: bias; precise keeps the order of the unfused ops ((acc * scale + bias) * w)
     const uint i = row_idx.x * p.moe_w_s1 + row_idx.y * p.moe_w_s2;
-    // precise: no reordering of the two products
-    precise float vs = p.moe_s_off != 0 ? v * data_moe_w[p.moe_s_off + i] : v;
-    precise float r = vs * data_moe_w[i];
+    precise float r = v;
+    if (p.moe_s_off != 0) {
+        r = r * data_moe_w[p.moe_s_off + i];
+    }
+    if ((p.moe_w & 2) != 0) {
+        r = r + data_moe_w[p.moe_b_off + expert * p.moe_b_s1 + row];
+    }
+    if ((p.moe_w & 1) != 0) {
+        r = r * data_moe_w[i];
+    }
     return r;
 }
 #endif
@@ -556,7 +566,7 @@ void main() {
                 const u16vec2 row_idx = row_ids[row_i - ic * BN];
 
                 if (dr + cm_row * TM + store_r < p.M) {
-                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(apply_weight_scale(apply_moe_w(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), row_idx), dr + cm_row * TM + store_r, expert_idx));
+                    data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr + cm_row * TM + store_r] = FLOAT_TO_D(apply_weight_scale(apply_moe_w(float(coopmat_stage[warp_i * TM * TN + (col + store_c) * TM + store_r]), row_idx, dr + cm_row * TM + store_r, expert_idx), dr + cm_row * TM + store_r, expert_idx));
                 }
             }
             barrier();
@@ -635,10 +645,10 @@ void main() {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * (TM / 2) + wsir * (TM / 2) + cr;
 #ifdef MUL_MAT_ID
                     if (dr_warp + 2 * cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = FLOAT_TO_D(apply_weight_scale(apply_moe_w(float(sums[sums_idx].x), row_idx), dr_warp + 2 * cr, expert_idx));
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr] = FLOAT_TO_D(apply_weight_scale(apply_moe_w(float(sums[sums_idx].x), row_idx, dr_warp + 2 * cr, expert_idx), dr_warp + 2 * cr, expert_idx));
                     }
                     if (dr_warp + 2 * cr + 1 < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = FLOAT_TO_D(apply_weight_scale(apply_moe_w(float(sums[sums_idx].y), row_idx), dr_warp + 2 * cr + 1, expert_idx));
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + 2 * cr + 1] = FLOAT_TO_D(apply_weight_scale(apply_moe_w(float(sums[sums_idx].y), row_idx, dr_warp + 2 * cr + 1, expert_idx), dr_warp + 2 * cr + 1, expert_idx));
                     }
 #else
                     if (stream_k) {

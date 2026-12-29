@@ -222,8 +222,8 @@ B: the MUL with the router weights after the down projection (`ffn_moe_weighted`
 the mat-vec path are unchanged). Upstream fuses this MUL only into the mat-vec path; no PR for the matmul path. Gemma-4
 has a per-expert scale on the down projection (src[3]); it ran as a separate pass inside the MUL_MAT_ID time. With
 the fusion a scratch copy holds the router weights and the scale of each (slot, token), and the store computes
-`(acc * scale) * w` as the two unfused ops do, so the output is the same to the bit. gpt-oss is not fused (ADD_ID
-bias between the matmul and the MUL). `GGML_VK_NO_MOE_W_FUSE=1` turns it off. `lunar-moe-w.ps1`, perf logger medians
+`(acc * scale) * w` as the two unfused ops do, so the output is the same to the bit. gpt-oss needs its ADD_ID
+bias in the store too (below). `GGML_VK_NO_MOE_W_FUSE=1` turns it off. `lunar-moe-w.ps1`, perf logger medians
 of 20 timed graphs, alternating, GPU ms per graph on / off:
 
 | model | pp512 | pp1024 | per call off -> on |
@@ -246,6 +246,30 @@ scale)`, and gave 0.241 (same top 87.6%); `-ub 128` / `256` against `512` withou
 are no rounding control. test-backend-ops MUL_MAT_ID 1753/1753, MUL_MAT_ID_FUSION 30/30 on Lunar Lake on and off; on
 lavapipe MUL_MAT_ID_FUSION 24/24 fused, unfused and without coopmat, and the new cases fail with a deliberate error
 (router weight ignored: 4/16; scale pass skipped: 0/8 with a per-expert scale).
+
+gpt-oss: the experts' biases (ADD_ID) in the same store. gate / up are MUL_MAT_ID + ADD_ID (a GLU follows), down is
+MUL_MAT_ID + ADD_ID + MUL; the store computes `(acc + bias[expert, row]) * w` in the order of the unfused ops. For the
+down projection a scratch copy holds the router weights and the biases (one binding); the bias alone is bound as it
+is. Not with a per-expert scale (no model has both). gpt-oss keeps its f32 accumulators for the down projection; the
+bias is added to the f32 result. `lunar-moe-b.ps1`, ac55e5ec3, perf logger medians of 20 timed graphs, alternating,
+GPU ms per graph on / off:
+
+| model | pp512 | pp1024 | pp2048 |
+|---|---|---|---|
+| gpt-oss-20b UD-Q4_K_XL | 533.5 / 549.1 (0.972x) | 900.9 / 968.1 (0.931x) | 1,847.0 / 2,013.4 (0.917x) |
+| Gemma-4 26B-A4B UD-IQ4_NL (router weights, as before) | 593.0 / 633.6 (0.936x) | | |
+| Qwen3.6-35B-A3B UD-IQ3_S (router weights, as before) | 728.0 / 753.6 (0.966x) | | |
+
+ADD_ID (69 calls, 391 / 851 / 1,849 us) and the router-weight MUL (24 calls, 436 / 924 / 2,054 us) are gone from the
+gpt-oss graph. At pp512 the gain (16 ms) is smaller than the removed ops (38 ms): the fused down projection took
+6,672 us per call, the fused gate / up 5,595 us (the unfused lines merge the three projections, so the cost of the
+down epilogue alone is not separable; not checked further). KLD against the Vulkan run without the fusion: every
+chunk's perplexity is the same for all three models, mean KLD -0.000016 / -0.000012 / -0.000000 (gpt-oss / Qwen3.6
+/ Gemma-4), same top 100%; the small negative values are the floor of the stored base logits (Gemma-4, bit identical
+since f892e33df, gives -0.000057 to 0.000054 per token too). gpt-oss against CPU logits: 0.007233 on and off, PPL
+16.90 (finite). test-backend-ops on Lunar Lake: MUL_MAT_ID 1753/1753, MUL_MAT_ID_FUSION 42/42, ADD_ID 73/73 on and off;
+on lavapipe MUL_MAT_ID_FUSION 36/36 fused, unfused and without coopmat, and the 12 bias cases fail with the bias of
+the wrong expert (0/12).
 
 ## Token generation, Lunar Lake
 
