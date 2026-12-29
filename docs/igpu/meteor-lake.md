@@ -484,6 +484,15 @@ still 107/107, 127/127, 85/85. `GGML_VK_MMQ_REG_Q6K=0` keeps Q6_K on MMQ. The la
 battery; the MMQ times are lower than in `mtl-moe-iq-ops.ps1` (1.2-1.9 vs 2.1-2.4 TOPS), the comparison alternates
 settings, so it holds.
 
+### Router weights in the MUL_MAT_ID store (cc2647e2a): no change on Meteor Lake
+
+The Lunar Lake fusion of the router-weight MUL into the MoE matmul store (lunar-lake.md) only applies to the f16/f32
+activation path of `mul_mm.comp`. Meteor Lake runs MMQ or the register matmul (q8_1 activations) for these matmuls,
+so it does not fire. `mtl-moe-w-check.ps1`, cc2647e2a, on / off (`GGML_VK_NO_MOE_W_FUSE=1`): test-backend-ops
+MUL_MAT_ID 1753/1753 and MUL_MAT_ID_FUSION 30/30 both; no MUL_MAT_ID_MUL line in any graph of Gemma-4 26B-A4B,
+Qwen3.6-35B-A3B UD-IQ3_S, Qwen3-Coder-30B-A3B or gpt-oss-20b at pp512 and pp2048 (`-ub` = p); GPU ms per graph
+0.973-1.012x (noise, perf logger medians, `-r 5`, 2 alternating rounds); KLD on against off 0, same top 100%, all four.
+
 ## Token generation, Meteor Lake
 
 Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;
