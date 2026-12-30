@@ -9,6 +9,7 @@ AGENTS.md and CONTRIBUTING.md are upstream's rules for contributions to ggml-org
 - The assistant may write commit messages and commit or push to `igpu` once the user agreed to the change. Style: like the existing `git log` (subject `vulkan: ...`, body with what was measured).
 - Before history is rewritten (e.g. rebase onto upstream), push a backup branch `igpu-backup-YYYYMMDD` and push `igpu` with `--force-with-lease`.
 - No PRs to upstream. Upstream does not accept AI-written PR descriptions or commit messages.
+- Commit messages name upstream issues and PRs without `#` and without a URL (`upstream PR 34121`). GitHub links a `#number` or URL in a commit pushed to this public fork from that upstream issue or PR, and again after every rebase. Links in README-igpu.md and docs/igpu are fine.
 - Code only for measurements (probe switches, debug prints) is not committed.
 - When a change lands, update the change table and "Latest results" in README-igpu.md, and the measurements on the GPU's page in docs/igpu/ (new knobs in docs/igpu/knobs.md).
 
