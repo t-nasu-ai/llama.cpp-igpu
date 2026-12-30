@@ -307,6 +307,23 @@ After the rebase onto 6f5774124 (`mtl-kld-rebase.ps1`, 4afebe3c1, driver 32.0.10
 Within 1-2 standard errors of the runs without the fork's paths, no nan. The gpt-oss rows with the head size 64
 kernel are in the section on it.
 
+Release check at 84904db88 (`kld-release.ps1`, driver 32.0.101.9150; since igpu-b13899-075a068 the MoE epilogue in
+the MMQ and register / int8 stores and dense Q5_0 on the register matmul). Base from the CPU (f16 cache, `-ub 512`),
+20 chunks; fork off: `GGML_VK_MMQID_W8=0 GGML_VK_MMQ_REG=0 GGML_VK_MMQID_REG=0 GGML_VK_LPG_FA=0
+GGML_VK_MOE_FUSE_MMVQ=1 GGML_VK_NO_MOE_W_FUSE=1`. test-backend-ops MUL_MAT 3964/3964, MUL_MAT_ID 1753/1753,
+MUL_MAT_ID_FUSION 46/46, ADD_ID 73/73, FLASH_ATTN_EXT 6467/6467. Mean KLD:
+
+| model | CPU `-ub 256` / q8_0 | `-ub 512` fork / off | `-ub 2048` fork / off | q8_0 `-ub 512` fork |
+|---|---|---|---|---|
+| gpt-oss-20b UD-Q4_K_XL | 0 / - | 0.00667 / 0.00613 | same / same | |
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.01061 / 0.01007 | 0.01221 / 0.01182 | 0.01210 / 0.01182 | 0.01197 |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.00679 / 0.00759 | 0.00654 / 0.00631 | same / same | 0.00678 |
+| Qwen4-35B-A3B UD-IQ4_NL | 0.02417 / - (*) | 0.02432 / same | 0.02459 / 0.02359 | 0.02411 |
+
+Within 1-2 standard errors of the runs without the fork's paths (gpt-oss +-0.0006), no nan. (*) The CPU run with a
+q8_0 cache could not load Qwen4 ("insufficient system resources" from Windows); the Vulkan runs did. Qwen4's
+selection of rows (QSA) makes even the CPU at `-ub 256` 0.024 from the CPU at `-ub 512`.
+
 DP4a ceiling in a Vulkan shader (`dp4a-peak.ps1` with a test patch, not committed): a shader that runs independent
 DP4a accumulator chains in registers, dispatched with the op count of MUL_MAT 4096 x 512 x 14336. 4-32 chains per
 invocation and workgroups of 64-256: 9.2-10.1 TOPS (best 10.0 with subgroup 16 required); with subgroup 32 it spills

@@ -862,3 +862,21 @@ without the mask skip, `GGML_VK_XE_FA_NO_MASK_SKIP=1`, and `-ub 16` with a q8_0 
 
 Within 1-2 standard errors (gpt-oss `-ub 16` +-0.0013), no nan. The runs without the mask skip are bit-identical to
 the fork's: a skipped chunk adds exactly zero.
+
+Release check at 84904db88 (`kld-release.ps1`; since igpu-b13899-075a068 the MoE epilogue in the `mul_mm.comp` store).
+Base from the CPU (f16 cache, `-ub 512`), prefill 20 chunks, decode `-ub 1` 6 chunks; prefill off:
+`GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT=1 GGML_VK_GDN_TB=1 GGML_VK_GDN_COPY_V=-1 GGML_VK_NO_MOE_W_FUSE=1`, decode off as
+above. test-backend-ops MUL_MAT 3964/3964, MUL_MAT_ID 1753/1753, MUL_MAT_ID_FUSION 46/46, ADD_ID 73/73,
+FLASH_ATTN_EXT 6467/6467. Mean KLD:
+
+| model | CPU `-ub 256` / q8_0 | `-ub 512` fork / off | `-ub 2048` fork / off | q8_0 `-ub 512` fork | decode fork / off |
+|---|---|---|---|---|---|
+| gpt-oss-20b UD-Q4_K_XL | 0 / - | 0.0065 / same | same / same | | 0.0092 / 0.0068 (**) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 0.0106 / 0.0101 | 0.0117 / 0.0118 | same / same | 0.0114 | 0.0107 / 0.0106 |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 0.0068 / 0.0076 | 0.0060 / same | same / same | 0.0067 | 0.0060 / 0.0062 |
+| Qwen4-35B-A3B UD-IQ4_NL | 0.0242 / 0.0222 | 0.0265 / same | 0.0273 / 0.0266 | 0.0275 | 0.0268 / 0.0270 |
+| Qwen3.8-27B UD-Q3_K_XL | 0 / 0.0035 | 0.0042 / 0.0042 | same / same | 0.0043 | 0.0038 / 0.0034 |
+
+Within 1-2 standard errors, no nan. The MoE epilogue rounds as the unfused ops, so gpt-oss, Qwen3-Coder and Qwen4 at
+`-ub 512` are identical with it on and off. (**) gpt-oss decode +-0.0024 over 6 chunks; over 20 chunks
+(`lunar-oss-dec.ps1`) fork 0.006486 +/- 0.000754, off 0.006710 +/- 0.000485, same top 96.57% both.
