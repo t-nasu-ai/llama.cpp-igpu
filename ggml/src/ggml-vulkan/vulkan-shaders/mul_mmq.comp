@@ -70,6 +70,16 @@ layout (push_constant) uniform parameter
     uint row_ids_offset;
     uint scale_per_expert;
     uint scale_ne0;
+    uint stride_a_k;            // fp8 shader only
+    uint stride_scale;
+    uint stride_scale_expert;
+    uint a_index_size;
+    uint moe_w;
+    uint moe_w_s1;
+    uint moe_w_s2;
+    uint moe_s_off;
+    uint moe_b_off;
+    uint moe_b_s1;
 #else
     uint base_work_group_z;
     uint num_batches;
@@ -137,6 +147,9 @@ int32_t cache_b_qsum[2];
 
 
 #include "mul_mm_id_funcs.glsl"
+#ifdef MUL_MAT_ID
+#include "mul_mm_id_epi.glsl"
+#endif
 #include "mul_mmq_funcs.glsl"
 
 void main() {
@@ -360,7 +373,7 @@ void main() {
                     const uint sums_idx = (wsic * TN + cc) * WMITER * TM + wsir * TM + cr;
 #ifdef MUL_MAT_ID
                     if (dr_warp + cr < p.M) {
-                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + cr] = FLOAT_TO_D(apply_weight_scale(sums[sums_idx].x, dr_warp + cr, expert_idx));
+                        data_d[row_idx.y * p.batch_stride_d + row_idx.x * p.stride_d + dr_warp + cr] = FLOAT_TO_D(apply_weight_scale(apply_moe_w(float(sums[sums_idx].x), row_idx, dr_warp + cr, expert_idx), dr_warp + cr, expert_idx));
                     }
 #else
                     if (dr_warp + cr < p.M && dc_warp + cc < p.N) {

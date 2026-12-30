@@ -10927,10 +10927,12 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
     }
 }
 
-// out: the tensor written (the last fused op), moe_w: router weights of a fused MUL, moe_b: biases of a fused ADD_ID
-// (mul_mm.comp only)
+// out: the tensor written (the last fused op), moe_w: router weights of a fused MUL, moe_b: biases of a fused ADD_ID.
+// The store of mul_mm.comp and mul_mmq.comp applies them; for the other matmuls (register / int8 kernels) epi_done is
+// set to false and dst is written as without the fusion.
 static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
-                                     const ggml_tensor * out = nullptr, const ggml_tensor * moe_w = nullptr, const ggml_tensor * moe_b = nullptr) {
+                                     const ggml_tensor * out = nullptr, const ggml_tensor * moe_w = nullptr, const ggml_tensor * moe_b = nullptr,
+                                     bool * epi_done = nullptr) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_id_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
     std::cerr << "), (" << ids << ", name=" << ids->name << ", type=" << ids->type << ", ne0=" << ids->ne[0] << ", ne1=" << ids->ne[1] << ", ne2=" << ids->ne[2] << ", ne3=" << ids->ne[3] << ", nb0=" << ids->nb[0] << ", nb1=" << ids->nb[1] << ", nb2=" << ids->nb[2] << ", nb3=" << ids->nb[3];
@@ -10961,10 +10963,6 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     const uint64_t n_as = ne02;
 
-    if (!out) {
-        out = dst;
-    }
-    ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)out->buffer->context;
     ggml_backend_vk_buffer_context * src0_buf_ctx = (ggml_backend_vk_buffer_context *)src0->buffer->context;
     ggml_backend_vk_buffer_context * src1_buf_ctx = (ggml_backend_vk_buffer_context *)src1->buffer->context;
 
@@ -11143,6 +11141,23 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     vk_pipeline count_experts = dst->type == GGML_TYPE_BF16 ? ctx->device->pipeline_count_experts_bf16 : ctx->device->pipeline_count_experts;
 
+    // the epilogue in the store: mul_mm.comp, and mul_mmq.comp (not the int8 coopmat MMQ, the register or int8 kernels)
+    const bool epi_store = (moe_w || moe_b) && !use_w8 && !quantize_y_fp8 && !ctx->device->coopmat2 &&
+                           pipeline != ctx->device->pipeline_mmq_reg_id_q2_k && pipeline != ctx->device->pipeline_mmq_reg_id_q3_k &&
+                           (!quantize_y || !ctx->device->coopmat_int_support);
+    if (epi_done) {
+        *epi_done = epi_store;
+    }
+    if (!epi_store) {
+        out = nullptr;
+        moe_w = nullptr;
+        moe_b = nullptr;
+    }
+    if (!out) {
+        out = dst;
+    }
+    ggml_backend_vk_buffer_context * dst_buf_ctx = (ggml_backend_vk_buffer_context *)out->buffer->context;
+
     const size_t expert_data_size = sizeof(uint32_t) * row_map_words;
     // the fused epilogue reads one array: the router weights or the biases alone are bound as they are; with a per-expert
     // scale (src[3]) or both, behind the row map a copy of the weights, the scale of each (slot, token) and the biases.
@@ -11199,8 +11214,6 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
     vk_buffer d_D = dst_buf_ctx->dev_buffer;
     const uint64_t d_buf_offset = vk_tensor_offset(out) + out->view_offs;
     GGML_ASSERT(d_D != nullptr);
-    // the epilogue is applied by the mul_mm.comp store only
-    GGML_ASSERT(!(moe_w || moe_b) || (!quantize_y && !use_w8 && !ctx->device->coopmat2));
     vk_matmul_moe_epi moe;
     if (moe_w || moe_b) {
         moe.sb = moe_scr ? vk_subbuffer{ ctx->prealloc_split_k, moe_w_off, moe_w_sz } : ggml_vk_tensor_subbuffer(ctx, moe_w ? moe_w : moe_b);
@@ -12170,7 +12183,7 @@ bool ggml_vk_use_mul_mat_vec_id(const ggml_backend_vk_context * ctx, const struc
 }
 
 // MUL_MAT_ID in mul_mm.comp followed by an ADD_ID with the experts' biases (add) and / or the MUL with the router weights
-// [1, n_used, n_tokens] (mul): the store adds and multiplies. GGML_VK_NO_MOE_W_FUSE turns both off.
+// [1, n_used, n_tokens] (mul): the store adds and multiplies (mul_mm.comp, mul_mmq.comp). GGML_VK_NO_MOE_W_FUSE turns both off.
 static bool ggml_vk_mmid_mm_epi_ok(const ggml_backend_vk_context * ctx, const ggml_tensor * mmid, const ggml_tensor * add, const ggml_tensor * mul) {
     static const bool off = getenv("GGML_VK_NO_MOE_W_FUSE") != nullptr;
     const ggml_tensor * src0 = mmid->src[0];
@@ -12207,13 +12220,8 @@ static bool ggml_vk_mmid_mm_epi_ok(const ggml_backend_vk_context * ctx, const gg
             return false;
         }
     }
-    // the B type of ggml_vk_mul_mat_id_q_f16: MMQ (q8_1) has no epilogue
-    ggml_backend_vk_context * c = const_cast<ggml_backend_vk_context *>(ctx);
-    const ggml_type f16_type = src0->type == GGML_TYPE_BF16 ? GGML_TYPE_BF16 : GGML_TYPE_F16;
-    const bool prefer_f16_b = ctx->device->coopmat_support && ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ggml_is_quantized(src0->type);
-    const ggml_type quantize_type = ggml_vk_can_use_mmq(ctx->device, mmid) ? GGML_TYPE_Q8_1 : GGML_TYPE_COUNT;
-    const ggml_type y_type = ggml_vk_mul_mat_b_type(c, src0->type, src1, f16_type, mmid->type, ggml_prec_get_acc(mmid), true, quantize_type, prefer_f16_b);
-    return y_type != GGML_TYPE_Q8_1 && y_type != GGML_TYPE_F8_E4M3;
+    // the fp8 path runs only without fused ops; the matmuls without an epilogue run the fused ops one after another
+    return ggml_vk_get_fp8_quantization(ctx->device, mmid).pipeline == nullptr;
 }
 
 void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -12234,7 +12242,25 @@ void ggml_vk_mul_mat_id(ggml_backend_vk_context * ctx, vk_context& subctx, const
         if (mul->op != GGML_OP_MUL) {
             mul = nullptr;
         }
-        folded = ggml_vk_mul_mat_id_q_f16(ctx, subctx, src0, src1, src2, dst, mul ? mul : add, mul ? mul->src[1] : nullptr, add ? add->src[1] : nullptr);
+        bool epi_done = false;
+        folded = ggml_vk_mul_mat_id_q_f16(ctx, subctx, src0, src1, src2, dst, mul ? mul : add, mul ? mul->src[1] : nullptr, add ? add->src[1] : nullptr, &epi_done);
+        if (!epi_done) {
+            // this matmul has no epilogue: the fused ops one after another
+            if (dst->src[3] != nullptr && !folded && dst->type != GGML_TYPE_BF16) {
+                ggml_vk_mul_mat_scale(ctx, subctx, dst);
+            }
+            folded = true;
+            ggml_tensor * cur = dst;
+            if (add) {
+                ggml_vk_sync_buffers(ctx, subctx);
+                ggml_vk_add_id(ctx, subctx, cur, add->src[1], add->src[2], const_cast<ggml_tensor *>(add));
+                cur = const_cast<ggml_tensor *>(add);
+            }
+            if (mul) {
+                ggml_vk_sync_buffers(ctx, subctx);
+                ggml_vk_mul(ctx, subctx, cur, mul->src[1], const_cast<ggml_tensor *>(mul));
+            }
+        }
     } else {
         folded = ggml_vk_mul_mat_id_q_f16(ctx, subctx, src0, src1, src2, dst);
     }

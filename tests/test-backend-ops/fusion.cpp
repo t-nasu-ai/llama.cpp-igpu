@@ -4856,6 +4856,9 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true, false, true));
             test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true, true, true));
         }
+        // Q2_K: the register matmul on Xe-LPG has no epilogue, the fused ops run one after another
+        test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_Q2_K, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true));
+        test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_Q2_K, GGML_TYPE_F32, 128, 8, false, 768, bs, 2048, 1, true, false, true));
         // gpt-oss shapes: 32 experts, 4 used, k = 2880
         test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 4, false, 768, bs, 2880, 1, false, false, false, true));
         test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_MXFP4, GGML_TYPE_F32, 32, 4, false, 768, bs, 2880, 1, true, false, false, true));

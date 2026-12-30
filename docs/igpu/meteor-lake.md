@@ -493,6 +493,31 @@ MUL_MAT_ID 1753/1753 and MUL_MAT_ID_FUSION 30/30 both; no MUL_MAT_ID_MUL line in
 Qwen3.6-35B-A3B UD-IQ3_S, Qwen3-Coder-30B-A3B or gpt-oss-20b at pp512 and pp2048 (`-ub` = p); GPU ms per graph
 0.973-1.012x (noise, perf logger medians, `-r 5`, 2 alternating rounds); KLD on against off 0, same top 100%, all four.
 
+
+### MoE epilogue in the MMQ store
+
+The same epilogue (router weights, Gemma-4's per-expert scale, gpt-oss's ADD_ID biases; `mul_mm_id_epi.glsl`) in the
+MUL_MAT_ID store of `mul_mmq.comp`. The register / int8 MoE kernels (`mul_mmq_reg_id.comp`: Q2_K / Q3_K, and IQ2_S /
+IQ3_S / MXFP4 from 48 rows per expert) have none yet: there the fused ops run one after another, which is the work of
+the unfused graph. `mtl-moe-mmq.ps1`, c9f737ac1, perf logger medians of 20 timed graphs (`-r 10`, 2 alternating
+rounds), GPU ms per graph off (`GGML_VK_NO_MOE_W_FUSE=1`) -> on:
+
+| model | pp512 | pp2048 | per call off -> on |
+|---|---|---|---|
+| Gemma-4 26B-A4B UD-IQ4_NL | 1,410.3 -> 1,330.8 (0.944x) | | MUL 1,341 -> 167 us; iq4_nl down 11,272 -> 10,180 us (scale pass gone) |
+| Qwen3.6-35B-A3B UD-IQ3_S | 1,516.3 -> 1,497.3 (0.988x) | 4,632.2 -> 4,559.1 (0.984x) | pp512 MUL 836 -> 369 us, iq3_s down 6,966 -> 7,242 us; pp2048 the iq3_s down runs int8 (+ the MUL, 3,719 us) |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 1,055.3 -> 1,026.6 (0.973x) | | MUL 976 -> none; q3_K down (register kernel) 7,265 -> 7,947 us with the MUL in it |
+| gpt-oss-20b UD-Q4_K_XL | 1,425.5 -> 1,413.9 (0.992x) | 4,250.1 -> 4,356.6 (1.025x) | int8 kernels from pp512 (64 rows per expert): the ADD_ID and MUL move into the fused lines |
+
+The store itself costs 0.1-0.3 ms per MMQ call. gpt-oss at pp2048 is within the noise (single graphs 4.17-4.78 s in
+both settings). test-backend-ops MUL_MAT_ID 1753/1753, MUL_MAT_ID_FUSION 46/46, ADD_ID 73/73 on and off (the Q2_K and
+the 512-token MXFP4 cases run the register / int8 kernels). KLD of the prefill against the Vulkan run without it
+-0.000000 on all four, same top 100%. lavapipe (integer dot test hack, no coopmat): MUL_MAT_ID_FUSION 36/36 fused and
+with the epilogue forced off; without the epilogue in the MMQ store the 12 MMQ cases fail (0/12).
+
+`GGML_VK_GDN_COPY_V=512` (contiguous v copy of the Gated DeltaNet, Xe2 default), Qwen3.6 pp1024 (`-ub 1024`), same
+run: GPU ms per graph 2,505.2 -> 2,484.3 (0.992x), but GATED_DELTA_NET 7,691 -> 7,923 us per call. No gain; stays off
+on Meteor Lake.
 ## Token generation, Meteor Lake
 
 Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;
