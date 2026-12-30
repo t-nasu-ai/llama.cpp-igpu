@@ -498,8 +498,8 @@ Qwen3.6-35B-A3B UD-IQ3_S, Qwen3-Coder-30B-A3B or gpt-oss-20b at pp512 and pp2048
 
 The same epilogue (router weights, Gemma-4's per-expert scale, gpt-oss's ADD_ID biases; `mul_mm_id_epi.glsl`) in the
 MUL_MAT_ID store of `mul_mmq.comp`. The register / int8 MoE kernels (`mul_mmq_reg_id.comp`: Q2_K / Q3_K, and IQ2_S /
-IQ3_S / MXFP4 from 48 rows per expert) have none yet: there the fused ops run one after another, which is the work of
-the unfused graph. `mtl-moe-mmq.ps1`, c9f737ac1, perf logger medians of 20 timed graphs (`-r 10`, 2 alternating
+IQ3_S / MXFP4 from 48 rows per expert) had none in this run: there the fused ops ran one after another, which is the
+work of the unfused graph (since 190ae20d8 they have it, below). `mtl-moe-mmq.ps1`, c9f737ac1, perf logger medians of 20 timed graphs (`-r 10`, 2 alternating
 rounds), GPU ms per graph off (`GGML_VK_NO_MOE_W_FUSE=1`) -> on:
 
 | model | pp512 | pp2048 | per call off -> on |
@@ -514,6 +514,21 @@ both settings). test-backend-ops MUL_MAT_ID 1753/1753, MUL_MAT_ID_FUSION 46/46, 
 the 512-token MXFP4 cases run the register / int8 kernels). KLD of the prefill against the Vulkan run without it
 -0.000000 on all four, same top 100%. lavapipe (integer dot test hack, no coopmat): MUL_MAT_ID_FUSION 36/36 fused and
 with the epilogue forced off; without the epilogue in the MMQ store the 12 MMQ cases fail (0/12).
+
+The register / int8 kernel (`mul_mmq_reg_id.comp`: Q2_K / Q3_K register, IQ2_S / IQ3_S W8, MXFP4 W8F) with the same
+epilogue in its store; for W8 every step of experts gets it. `mtl-moe-reg.ps1`, 190ae20d8, same method:
+
+| model | pp512 | pp2048 | per call off -> on |
+|---|---|---|---|
+| gpt-oss-20b UD-Q4_K_XL | 1,428.4 -> 1,352.1 (0.947x) | 4,235.7 -> 3,974.0 (0.938x) | ADD_ID (640 / 2,830 us x 69) and MUL (683 / 2,888 us x 24) gone; W8F gate / up 14,182 / 39,128 us, down 17,024 / 41,599 us (unfused lines: 15,373 / 40,051 us, all three) |
+| Qwen3.6-35B-A3B UD-IQ3_S | | 4,649.9 -> 4,439.1 (0.955x) | MUL 3,656 -> 1,540 us (shared expert left); iq3_s down (W8) 20,136 -> 20,011 us |
+| Qwen3-Coder-30B-A3B UD-Q2_K_XL | 1,060.6 -> 992.5 (0.936x) | 4,331.1 -> 4,150.2 (0.958x) | MUL 929 / 4,108 us gone; q3_K down (register) 7,728 -> 7,157 us at pp512 |
+
+The store costs nothing measurable. test-backend-ops MUL_MAT_ID 1753/1753, MUL_MAT_ID_FUSION 46/46, ADD_ID 73/73 on and
+off; with the weight and bias index broken on purpose (probe build) 10/46, every fused q2_K (register), iq3_s,
+iq4_nl and mxfp4 (W8 / W8F) case fails. KLD against the Vulkan run without it -0.000000 on all three, same top 100%.
+lavapipe (vector width 512, `GGML_VK_MMQID_REG=1`, `GGML_VK_MMQID_W8_MIN_ROWS=1`): 20/20 on the register, W8 and W8F
+kernels, 0/20 with the broken index.
 
 `GGML_VK_GDN_COPY_V=512` (contiguous v copy of the Gated DeltaNet, Xe2 default), Qwen3.6 pp1024 (`-ub 1024`), same
 run: GPU ms per graph 2,505.2 -> 2,484.3 (0.992x), but GATED_DELTA_NET 7,691 -> 7,923 us per call. No gain; stays off

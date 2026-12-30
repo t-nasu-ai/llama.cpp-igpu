@@ -12,7 +12,7 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
 - `GGML_VK_MMVQ_WG`, `GGML_VK_MMVQ_ID_WG`: `subgroup` or `large`, same syntax
 - `GGML_VK_MMVQ_LANES`, `GGML_VK_MMVQ_ID_LANES`: lanes per row in the single-subgroup MMVQ shader, e.g. `iq3_s=4`
   (default: the whole subgroup works on one row, except IQ3_S and IQ4_NL MoE on Xe2 which use 8; `iq3_s=16` turns that off).
-- `GGML_VK_NO_MOE_W_FUSE=1`: MoE prefill in `mul_mm.comp` (Xe2 f16 XMX path) and `mul_mmq.comp` (Xe-LPG MMQ): run the MUL with the router weights (and a
+- `GGML_VK_NO_MOE_W_FUSE=1`: MoE prefill in `mul_mm.comp` (Xe2 f16 XMX path) `mul_mmq.comp` and `mul_mmq_reg_id.comp` (Xe-LPG MMQ, register / int8): run the MUL with the router weights (and a
   per-expert scale) and the ADD_ID with the experts' biases as separate ops instead of in the MUL_MAT_ID store
 - `GGML_VK_MOE_FUSE_MMVQ=1`: on Intel, use upstream's fused MoE down projection + expert sum (MOE_DOWN_SUM, #33745)
   also where the regular path takes MMVQ (default: such a down projection stays on MMVQ).

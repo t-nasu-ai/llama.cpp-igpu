@@ -135,7 +135,7 @@ struct vk_mat_mat_id_push_constants {
     uint32_t stride_scale = 0;
     uint32_t stride_scale_expert = 0;
     uint32_t a_index_size = 0;
-    // mul_mm.comp fused MoE epilogue, one float array at binding 3; moe_w bit 0: router weights of a MUL,
+    // fused MoE epilogue (mul_mm_id_epi.glsl), one float array at binding 3; moe_w bit 0: router weights of a MUL,
     // dst *= w[slot * moe_w_s1 + token * moe_w_s2]; bit 1: ADD_ID bias, dst += w[moe_b_off + expert * moe_b_s1 + row];
     // moe_s_off != 0: first dst *= w[moe_s_off + slot / token index] (the per-expert scale of each slot)
     uint32_t moe_w = 0;

@@ -17,6 +17,7 @@
 // with dd as f16 and two 4-bit scales, dd * (2s + 1) per 16 values); M is a multiple of 16. Only the experts
 // stride_a .. stride_a + batch_stride_a - 1 are converted, tiles of other experts return.
 // W8F: MXFP4 converted by cvt_mxfp4_w8, the same layout with the f32 scale per 32 values as uint bits.
+// The fused MoE epilogue (router weights, per-expert scale, ADD_ID biases) is applied in the store.
 
 #define S 16
 #define TOKS 8 // rows (token, slot) per tile; lanes 8-15 hold copies and are not broadcast
@@ -54,7 +55,21 @@ layout(push_constant) uniform parameter {
     uint ne11;
     uint n_experts;
     uint row_ids_offset;
+    uint scale_per_expert;
+    uint scale_ne0;
+    uint stride_a_k;
+    uint stride_scale;
+    uint stride_scale_expert;
+    uint a_index_size;
+    uint moe_w;
+    uint moe_w_s1;
+    uint moe_w_s2;
+    uint moe_s_off;
+    uint moe_b_off;
+    uint moe_b_s1;
 } p;
+
+#include "mul_mm_id_epi.glsl"
 
 #if defined(DATA_A_Q3_K)
 #define A_BLOCK_BYTES 110 // block_q3_K: hmask[32], qs[64], scales[12], d; only 2-byte aligned
@@ -309,10 +324,11 @@ void main() {
 
 #define STORE(J) if (J < ne1) { \
         const uint dj = subgroupBroadcast(d_off, J); \
+        const uint pj = subgroupBroadcast(packed_row, J); \
         [[unroll]] for (uint i = 0; i < RW; i++) { \
             const uint row = row0 + i * S + lane; \
             if (row < p.M) { \
-                data_d[dj + row] = accf[i][J]; \
+                data_d[dj + row] = apply_moe_w(accf[i][J], u16vec2(pj & 0xFFFF, pj >> 16), row, expert); \
             } \
         } \
     }
