@@ -9780,6 +9780,16 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
             // IQ2_XXS: Qwen3.6-35B-A3B UD-IQ2_XXS tg128 18.55 -> 19.70 t/s with GGML_VK_FORCE_MMVQ=1 (4 rounds).
             // IQ2_XS / IQ3_XXS are not measured here yet.
             // GGML_VK_XE1_MMVQ_LEGACY=1 restores the previous behavior (fp16 for every type).
+            {
+                // PROBE ONLY: GGML_VK_PROBE_XE1_MMVQ=iq2_xs,iq3_xxs,q2_0 adds MMVQ for these types (dense and MoE)
+                static const char * add = getenv("GGML_VK_PROBE_XE1_MMVQ");
+                if (add) {
+                    const std::string list = std::string(",") + add + ",";
+                    if (list.find(std::string(",") + ggml_type_name(src0_type) + ",") != std::string::npos) {
+                        return true;
+                    }
+                }
+            }
             switch (src0_type) {
             case GGML_TYPE_Q2_K:
             case GGML_TYPE_Q3_K:
