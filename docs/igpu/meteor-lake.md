@@ -533,6 +533,26 @@ kernels, 0/20 with the broken index.
 `GGML_VK_GDN_COPY_V=512` (contiguous v copy of the Gated DeltaNet, Xe2 default), Qwen3.6 pp1024 (`-ub 1024`), same
 run: GPU ms per graph 2,505.2 -> 2,484.3 (0.992x), but GATED_DELTA_NET 7,691 -> 7,923 us per call. No gain; stays off
 on Meteor Lake.
+### Dense Q5_0 on the register matmul (gpt-oss)
+
+gpt-oss-20b UD-Q4_K_XL keeps its attention projections in Q5_0 (m = 4096 / 512, k = 2880); MMQ ran them at 1.75-2.9
+TOPS. `cvt_q5_0_w8.comp` converts them to the Q8_0 layout of the register matmul (int8 values -16..15, the f16 scale
+per 32 as f32; exact, the bit operations compared offline against the reference unpacking for every quant byte with
+both fifth bits in every position and 200,000 random blocks), then the Q8_0 kernel runs. It needs an even number of
+blocks per row (4-byte aligned rows; 2880 is 90 blocks). `GGML_VK_MMQ_REG_Q5_0=0` keeps MMQ. `mtl-q5reg.ps1`,
+c8eb0c397, perf logger medians of 20 timed graphs (`-r 10`, 2 alternating rounds), MMQ -> register:
+
+| | pp512 | pp2048 |
+|---|---|---|
+| GPU ms per graph | 1,387.9 -> 1,313.6 (0.946x) | 4,000.7 -> 3,735.3 (0.934x) |
+| Q5_0 matmuls, ms per graph | 127.0 -> 62.8 | 456.9 -> 194.9 |
+
+KLD of the prefill against CPU logits (`-ngl 0 --no-op-offload`, 10 chunks): MMQ 0.005490 +/- 0.000785 (same top
+96.90%), register 0.005700 +/- 0.000835 (96.31%), within the errors. test-backend-ops MUL_MAT q5_0 66/66 on both
+paths (new cases with gpt-oss's shapes, 90 blocks per row, and 3 blocks per row, which stays on MMQ). lavapipe
+(integer dot test hack, vector width 512, `GGML_VK_MMQ_REG=1`): 66/66, 8 cases on the register path; with the fifth
+bit of the upper 16 values taken from the lower ones those 8 fail.
+
 ## Token generation, Meteor Lake
 
 Same machine and builds, tg128, 2 alternating rounds of `-r 3`. The new per-type MMVQ default is not in this build;

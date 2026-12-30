@@ -1023,6 +1023,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_mmq_reg_q8_0[2];
     vk_pipeline pipeline_cvt_q8_0_w8;
     vk_pipeline pipeline_cvt_q8_0_w8_tile;
+    vk_pipeline pipeline_cvt_q5_0_w8;
     // dense Q4_K through the register matmul, converted with its mins
     vk_pipeline pipeline_mmq_reg_q4_k[2];
     vk_pipeline pipeline_mmq_reg_q6_k[2];

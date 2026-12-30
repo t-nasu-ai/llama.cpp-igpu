@@ -2230,7 +2230,8 @@ static uint32_t ggml_vk_mmqid_bk_step(const vk_device& device, ggml_type type_a)
     return xe1 && (type_a == GGML_TYPE_Q2_K || type_a == GGML_TYPE_Q3_K) ? 2u : 1u;
 }
 
-// Dense Q8_0 / Q4_K: register matmul (mul_mmq_reg_q8_0.comp) instead of MMQ, the weights converted to int8 first.
+// Dense Q8_0 / Q5_0 / Q4_K / Q5_K / Q6_K: register matmul (mul_mmq_reg_q8_0.comp) instead of MMQ, the weights converted
+// to int8 first.
 // Xe-LPG: on, Gemma-4 26B-A4B q8_0 matmuls 2.1-2.3 -> 4.4-6.6 TOPS, Qwen3-Coder q4_K 3.0-3.3 -> 5.2-6.5.
 // GGML_VK_MMQ_REG=0/1 turns it off/on.
 static bool ggml_vk_mmq_reg_enabled(const vk_device& device) {
@@ -5088,6 +5089,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
         ggml_vk_create_pipeline(device, device->pipeline_cvt_q8_0_w8, "cvt_q8_0_w8", cvt_q8_0_w8_len, cvt_q8_0_w8_data, "main", 3, 3 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
         ggml_vk_create_pipeline(device, device->pipeline_cvt_q8_0_w8_tile, "cvt_q8_0_w8_tile", cvt_q8_0_w8_tile_len, cvt_q8_0_w8_tile_data, "main", 3, 3 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
+        // dense Q5_0: values -16..15 to int8, the Q8_0 kernel
+        ggml_vk_create_pipeline(device, device->pipeline_cvt_q5_0_w8, "cvt_q5_0_w8", cvt_q5_0_w8_len, cvt_q5_0_w8_data, "main", 3, 3 * sizeof(uint32_t), {256, 1, 1}, {}, 1);
         // dense Q4_K: converted with its mins (d * sc, dmin * m per 32 values), MINS variant of the kernel
         {
             for (uint32_t i = 0; i < 2; i++) {
@@ -9436,11 +9439,14 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     // Q6_K: an int8 scale per 16 values, no mins
     static const bool reg_q6k_off = getenv("GGML_VK_MMQ_REG_Q6K") && atoi(getenv("GGML_VK_MMQ_REG_Q6K")) == 0;
     const bool reg_q6k = src0->type == GGML_TYPE_Q6_K && !reg_q6k_off && ctx->device->pipeline_mmq_reg_q6_k[0] && ne10 % 256 == 0;
+    // Q5_0: int8 values and a scale per 32 as Q8_0; an even number of blocks per row (4-byte aligned rows)
+    static const bool reg_q5_0_off = getenv("GGML_VK_MMQ_REG_Q5_0") && atoi(getenv("GGML_VK_MMQ_REG_Q5_0")) == 0;
+    const bool reg_q5_0 = src0->type == GGML_TYPE_Q5_0 && !reg_q5_0_off && ctx->device->pipeline_cvt_q5_0_w8 && (ne10 / 32) % 2 == 0;
     const uint64_t reg_s_sz = reg_rows * (ne10 / 32) * sizeof(float);
     const uint64_t reg_s_al = ggml_vk_align_size(reg_s_sz, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
     // Q4_K / Q5_K: d * sc and dmin * m; Q6_K: d and the scales of the two halves
     const uint64_t reg_sz = reg_q_sz + (reg_q4k || reg_q6k ? reg_s_al + reg_s_sz : reg_s_sz);
-    const bool use_reg = ctx->device->pipeline_mmq_reg_q8_0[0] && dst->type == GGML_TYPE_F32 && !quantize_y_fp8 && (src0->type == GGML_TYPE_Q8_0 || reg_q4k || reg_q6k) && quantize_y &&
+    const bool use_reg = ctx->device->pipeline_mmq_reg_q8_0[0] && dst->type == GGML_TYPE_F32 && !quantize_y_fp8 && (src0->type == GGML_TYPE_Q8_0 || reg_q5_0 || reg_q4k || reg_q6k) && quantize_y &&
                          !qx_needs_dequant && src0->nb[1] == ggml_row_size(src0->type, ne10) &&
                          ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
                          ne11 >= 16 && ne10 % 32 == 0 && (reg_q4k || reg_q6k || (ne01 * (ne10 / 32)) % 2 == 0) && ne01 <= 65535 * 16 &&
@@ -9489,7 +9495,8 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         }
         if (use_reg) {
             ggml_pipeline_request_descriptor_sets(ctx, reg_pipeline, 1);
-            ggml_pipeline_request_descriptor_sets(ctx, reg_q4k ? reg_cvt_k : reg_q6k ? ctx->device->pipeline_cvt_q6_k_w8 : (ne10 / 32) % 2 == 0 ? ctx->device->pipeline_cvt_q8_0_w8_tile : ctx->device->pipeline_cvt_q8_0_w8, 1);
+            ggml_pipeline_request_descriptor_sets(ctx, reg_q4k ? reg_cvt_k : reg_q6k ? ctx->device->pipeline_cvt_q6_k_w8 : reg_q5_0 ? ctx->device->pipeline_cvt_q5_0_w8 :
+                                                       (ne10 / 32) % 2 == 0 ? ctx->device->pipeline_cvt_q8_0_w8_tile : ctx->device->pipeline_cvt_q8_0_w8, 1);
         }
     }
 
@@ -9635,6 +9642,10 @@ static bool ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_cvt_q6_k_w8,
                 { vk_subbuffer{ d_X, x_buf_offset, x_range }, reg_q, reg_d, reg_m }, qpc,
                 { (uint32_t)(ne10 / 256) * 128, (uint32_t)CEIL_DIV(ne01, 16), 1 });
+        } else if (reg_q5_0) {
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_cvt_q5_0_w8,
+                { vk_subbuffer{ d_X, x_buf_offset, x_range }, reg_q, reg_d }, cpc,
+                { (uint32_t)CEIL_DIV(ne10 / 32, 16) * 256, (uint32_t)CEIL_DIV(ne01, 16), 1 });
         // tiles of 16 rows x 16 blocks when the rows are 4-byte aligned
         } else if ((ne10 / 32) % 2 == 0) {
             ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_cvt_q8_0_w8_tile,

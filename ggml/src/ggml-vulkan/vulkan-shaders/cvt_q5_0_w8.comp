@@ -1,0 +1,72 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// Q5_0 blocks to the layout of mul_mmq_reg_q8_0, as cvt_q8_0_w8 (TILE): values -16..15 as int8
+// [M / 16][K / 32][2][16] uvec4, scales [M / 16][K / 32][16]. Exact.
+// A workgroup converts 16 rows x 16 blocks (22 bytes each) through shared memory; needs an even number of blocks per
+// row, so that the rows are 4-byte aligned.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A1 { uint data_a1[]; };
+layout(binding = 1) writeonly buffer W { uvec4 data_w[]; };
+layout(binding = 2) writeonly buffer WD { float data_wd[]; };
+
+layout(push_constant) uniform parameter {
+    uint nb; // blocks
+    uint kb; // blocks per row
+    uint m;  // rows
+} p;
+
+const uint TW = 16 * 22 / 4; // words per row of the tile
+
+shared uint sh[16 * TW];
+
+// 4 bytes at a 2-byte aligned offset
+uint ld(const uint off) {
+    const uint k = off / 4;
+    return (off & 2) == 0 ? sh[k] : (sh[k] >> 16) | (sh[k + 1] << 16);
+}
+
+// bits 0-3 of x to bit 0 of bytes 0-3
+uint spread(const uint x) {
+    return (x & 1) | ((x & 2) << 7) | ((x & 4) << 14) | ((x & 8) << 21);
+}
+
+void main() {
+    const uint kb0 = gl_WorkGroupID.x * 16;
+    const uint r0 = gl_WorkGroupID.y * 16;
+    const uint tid = gl_LocalInvocationID.x;
+    const uint nkb = min(16, p.kb - kb0);
+
+    const uint nw = nkb * 22 / 4;
+    for (uint i = tid; i < 16 * TW; i += 256) {
+        const uint rl = i / TW;
+        const uint w = i % TW;
+        const uint r = r0 + rl;
+        sh[i] = (r < p.m && w < nw) ? data_a1[(r * p.kb + kb0) * 22 / 4 + w] : 0;
+    }
+    barrier();
+
+    const uint kl = tid / 16;
+    const uint rl = tid % 16;
+    if (kl >= nkb || r0 + rl >= p.m) {
+        return;
+    }
+    // d, qh[4], qs[16]: qs[j] holds values j (low nibble) and j + 16, bits j and j + 16 of qh their fifth bit
+    const uint base = rl * TW * 4 + kl * 22;
+    const uint d = (sh[base / 4] >> ((base & 2) * 8)) & 0xFFFF;
+    const uint qh = ld(base + 2);
+    uint o[8];
+    [[unroll]] for (uint v = 0; v < 4; v++) {
+        const uint q = ld(base + 6 + 4 * v);
+        // value - 16: the nibble, with 0xF0 above it when the fifth bit is 0
+        o[v]     = (q & 0x0F0F0F0F)        | ((~spread((qh >> (4 * v)) & 0xF) & 0x01010101) * 0xF0);
+        o[v + 4] = ((q >> 4) & 0x0F0F0F0F) | ((~spread((qh >> (16 + 4 * v)) & 0xF) & 0x01010101) * 0xF0);
+    }
+    const uint g = (r0 / 16) * p.kb + kb0 + kl;
+    data_w[g * 32 + rl] = uvec4(o[0], o[1], o[2], o[3]);
+    data_w[g * 32 + 16 + rl] = uvec4(o[4], o[5], o[6], o[7]);
+    data_wd[g * 16 + rl] = unpackHalf2x16(d).x;
+}

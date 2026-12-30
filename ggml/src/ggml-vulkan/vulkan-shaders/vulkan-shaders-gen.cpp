@@ -824,6 +824,7 @@ void process_shaders() {
     string_to_spv("cvt_mxfp4_w8", "cvt_mxfp4_w8.comp", {});
     string_to_spv("cvt_q8_0_w8", "cvt_q8_0_w8.comp", {});
     string_to_spv("cvt_q8_0_w8_tile", "cvt_q8_0_w8.comp", {{"TILE", "1"}});
+    string_to_spv("cvt_q5_0_w8", "cvt_q5_0_w8.comp", {});
     string_to_spv("mul_mmq_reg_q4_k", "mul_mmq_reg_q8_0.comp", {{"MINS", "1"}});
     string_to_spv("mul_mmq_reg_q6_k", "mul_mmq_reg_q8_0.comp", {{"SC16", "1"}});
     string_to_spv("cvt_q4_k_w8", "cvt_q4_k_w8.comp", {});
