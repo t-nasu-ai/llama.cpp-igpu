@@ -8800,7 +8800,7 @@ static void ggml_vk_matmul_id(
     if (dst_type == GGML_TYPE_BF16) {
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, ids, expert_count_buf, scale_sb }, pc, elements);
     } else {
-        // binding 3 is free in the f32 mul_mm.comp ID shader: fp8 weight scale or the fused MoE epilogue
+        // binding 3 (ids) is not read by the f32 ID shaders: fp8 weight scale or the fused MoE epilogue
         ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { a, b, d, moe.flags ? moe.sb : fp8.weight_scale.buffer ? fp8.weight_scale : ids, expert_count_buf }, pc, elements);
     }
 }
@@ -10928,8 +10928,8 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
 }
 
 // out: the tensor written (the last fused op), moe_w: router weights of a fused MUL, moe_b: biases of a fused ADD_ID.
-// The store of mul_mm.comp and mul_mmq.comp applies them; for the other matmuls (register / int8 kernels) epi_done is
-// set to false and dst is written as without the fusion.
+// The store of mul_mm.comp, mul_mmq.comp and mul_mmq_reg_id.comp applies them; for the other matmuls epi_done is set
+// to false and dst is written as without the fusion.
 static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
                                      const ggml_tensor * out = nullptr, const ggml_tensor * moe_w = nullptr, const ggml_tensor * moe_b = nullptr,
                                      bool * epi_done = nullptr) {
@@ -11141,10 +11141,10 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
 
     vk_pipeline count_experts = dst->type == GGML_TYPE_BF16 ? ctx->device->pipeline_count_experts_bf16 : ctx->device->pipeline_count_experts;
 
-    // the epilogue in the store: mul_mm.comp, and mul_mmq.comp (not the int8 coopmat MMQ, the register or int8 kernels)
-    const bool epi_store = (moe_w || moe_b) && !use_w8 && !quantize_y_fp8 && !ctx->device->coopmat2 &&
-                           pipeline != ctx->device->pipeline_mmq_reg_id_q2_k && pipeline != ctx->device->pipeline_mmq_reg_id_q3_k &&
-                           (!quantize_y || !ctx->device->coopmat_int_support);
+    // the epilogue in the store: mul_mm.comp, mul_mmq.comp and mul_mmq_reg_id.comp (not the int8 coopmat MMQ)
+    const bool epi_store = (moe_w || moe_b) && !quantize_y_fp8 && !ctx->device->coopmat2 &&
+                           (!quantize_y || use_w8 || pipeline == ctx->device->pipeline_mmq_reg_id_q2_k ||
+                            pipeline == ctx->device->pipeline_mmq_reg_id_q3_k || !ctx->device->coopmat_int_support);
     if (epi_done) {
         *epi_done = epi_store;
     }
@@ -11223,6 +11223,10 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
         moe.s_off = moe_s ? (uint32_t)ggml_nelements(moe_w) : 0;
         moe.b_off = moe_scr ? (uint32_t)(moe_b_pos / sizeof(float)) : 0;
         moe.b_s1  = moe_b ? (uint32_t)(moe_b->nb[1] / sizeof(float)) : 0;
+    }
+    if (getenv("GGML_VK_PROBE_EPI_BREAK")) { // PROBE ONLY: wrong router weight / bias index, the fused tests must fail
+        moe.w_s1 = moe.w_s2 = 0;
+        moe.b_s1 = 0;
     }
     vk_buffer d_X;
     uint64_t x_buf_offset = 0;
@@ -11417,7 +11421,7 @@ static bool ggml_vk_mul_mat_id_q_f16(ggml_backend_vk_context * ctx, vk_context& 
                 ne01, ne21, ne10, (uint32_t)e0, stride_b_y, ne01,
                 (uint32_t)n, stride_batch_y, ne20*ne21,
                 n_as, nei0, nei1, nbi1 / ggml_type_size(ids->type), ne11, row_ids_offset, max_tiles,
-                dst->type, scale_info, fp8
+                dst->type, scale_info, fp8, moe
             );  // NOLINT
         }
     } else {
