@@ -122,7 +122,7 @@ foreach ($md in $Models) {
         Write-Host ($md.Tag + " batch " + $n)
         Set-VkEnv $Pool
         $j = Join-Path $OutDir ("batch-" + $md.Tag + "-n" + $n + ".json")
-        if ($n -eq 1) { $a = @("-p", "0", "-n", "32") } else { $a = @("-p", "" + $n, "-n", "0") }
+        if ($n -eq 1) { $a = @("-p", "0", "-n", "32") } else { $a = @("-p", "$n", "-n", "0") }
         & $Bench @Common -b 1024 -ub 1024 -d 2048 @a -r 5 -o json 2> ($j + ".err") | Out-File -Encoding UTF8 $j
         Clear-VkEnv
         try {
@@ -142,7 +142,7 @@ foreach ($md in $Models) {
         $e = @{ GGML_VK_PERF_LOGGER = "1" } + $Pool
         Set-VkEnv $e
         $log = Join-Path $OutDir ("perf-" + $md.Tag + "-n" + $n + ".log")
-        if ($n -eq 1) { $a = @("-p", "0", "-n", "16") } else { $a = @("-p", "" + $n, "-n", "0") }
+        if ($n -eq 1) { $a = @("-p", "0", "-n", "16") } else { $a = @("-p", "$n", "-n", "0") }
         & $Bench @Common -b 1024 -ub 1024 -d 2048 @a -r 3 2>&1 | Out-File -Encoding UTF8 $log
         Clear-VkEnv
         $tabs["" + $n] = Op-Table $log 0

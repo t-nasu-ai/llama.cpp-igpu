@@ -847,6 +847,24 @@ and the output head); without it the steps would give about 25.8 t/s. `mtl-mtp-b
 prompt, 1000 tokens) gave Qwen3.6 1.46x at n-max 3; that run is deeper (a slower token without MTP) and longer, so
 the two do not contradict, and the recommended settings stay.
 
+Where the draft goes (`mtl-mtp-draft.ps1`: wall time of 2 rounds without the logger, then one run with the perf
+logger, its graphs split by op count into the main model's and the MTP head's), ms per step at n-max 1:
+
+| part | Qwen3.6 | Qwen4 |
+|---|---|---|
+| verify, main model (GPU) | 62.3 | 84.4 |
+| MTP draft graph (GPU) | 8.1 | 8.5 |
+| of it the output head (q6_K 248320 x 2048) | 5.8 | 6.1 |
+| MTP update graph, the accepted tokens through the MTP layer (GPU) | 2.3 | 2.6 |
+| rest: CPU and waits | 10.6 | 10.7 |
+| wall time per step | 83.3 | 106.3 |
+| one token without drafting (wall) | 54.5 | 72.6 |
+
+The verify row averages the 2-token graphs and the 15-20% of steps without a draft (1 token); the 2-token graph costs
+1.16x (Qwen3.6) / 1.21x (Qwen4) of the 1-token graph. The output head reads its 417 MB at about 70 GB/s, near the
+bandwidth. Sampling takes 48 ms for 257 tokens, so the rest is not the sampler; a step runs three `llama_decode`
+calls (verify, MTP update, draft) against one per token without drafting.
+
 ## Token generation with flash attention on Meteor Lake
 
 At long context the decode attention read the KV cache at about 11 GB/s (Qwen3.6, depth 16384: 16.6 of 66 ms per
