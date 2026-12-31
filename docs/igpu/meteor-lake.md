@@ -810,6 +810,43 @@ us), so the cost of the MoE mat-vec is neither the weight reads nor the columns;
 (access pattern across experts, workgroup balance). `GGML_VK_FORCE_MMVQ=1` does not change the MoE times here
 (1,418 / 1,411 us). Not kept.
 
+## MTP with Qwen4 and Qwen3.6 on Meteor Lake: cost of the verify batch
+
+3e4f376a3, driver 32.0.101.9150, `-fa 1`, q8_0 cache, one sequence. Qwen4-35B-A3B UD-IQ4_NL (IQ4_XS / Q4_K / Q5_K
+experts) with `-lm none -lzm on`, mtp-Qwen3.6-35B-A3B-UD-IQ3_S (IQ2_S / IQ4_XS gate/up, Q6_K down).
+
+Qwen4 without MTP (perf logger, first graph with the shader compile left out): pp512 1,720 ms per graph (MoE matmul
+43%, dense 29%, GATED_DELTA_NET 7%), pp2048 5,888 ms (MoE 31%, dense 25%); decode 73.4 / 75.3 / 86.7 ms per token at
+depth 0 / 8k / 16k, the sparse attention ops 1-2%. tg128 `-lzm on` 14.92, off 13.31 t/s. The IQ4_XS / Q4_K MoE
+gate/up runs on MMQ at about 2.3-2.5 TOPS.
+
+A batch of N tokens at depth 2048 (`mtl-mtp-verify.ps1`, llama-bench `-r 5`, median), ms and ratio to one token:
+
+| N | Qwen4 | Qwen3.6 (mtp file) |
+|---|---|---|
+| 1 | 70.5 | 56.1 |
+| 2 | 90.5 (1.28x) | 67.7 (1.21x) |
+| 4 | 124.0 (1.76x) | 83.2 (1.48x) |
+| 8 | 152.3 (2.16x) | 121.4 (2.16x) |
+
+From 1 to 8 tokens nearly all the growth is the MoE mat-vec, with about 7x more distinct experts read: Qwen4 IQ4_XS
+gate/up 5.2 -> 35.2 ms, Q4_K gate/up 2.8 -> 16.9, Q4_K down 1.9 -> 12.8, Q5_K down 1.8 -> 10.5; Qwen3.6 IQ2_S
+6.2 -> 33.7, IQ4_XS 4.7 -> 33.5. Dense matmuls and GATED_DELTA_NET grow little.
+
+MTP (`llama-speculative-simple --spec-type draft-mtp --spec-draft-n-min 0 --spec-draft-p-min 0.6`, greedy, 256
+tokens, depth about 2k), decode t/s:
+
+| model | no drafting | n-max 1 | n-max 2 | n-max 3 |
+|---|---|---|---|---|
+| Qwen4 (raw prompt, 1 round) | 14.9 | 16.09 (1.08x, accept 93%) | - | 15.42 (1.03x, 82%) |
+| Qwen3.6 (`mtl-mtp-chat.ps1`, chat prompt, 2 rounds) | 17.82 | 20.96 (1.18x, 94%) | 20.03 (1.12x, 88%) | 18.66 (1.05x, 90%) |
+
+Qwen3.6 ends after one token on the raw prompt, hence the chat prompt. Qwen3.6 n-max 1: 257 tokens in 147 steps,
+about 84 ms per step against 67.7 ms for a 2-token batch, so a draft costs about 16 ms (the MTP layer with its MoE
+and the output head); without it the steps would give about 25.8 t/s. `mtl-mtp-bench.ps1` (llama-server, ~10k
+prompt, 1000 tokens) gave Qwen3.6 1.46x at n-max 3; that run is deeper (a slower token without MTP) and longer, so
+the two do not contradict, and the recommended settings stay.
+
 ## Token generation with flash attention on Meteor Lake
 
 At long context the decode attention read the KV cache at about 11 GB/s (Qwen3.6, depth 16384: 16.6 of 66 ms per
