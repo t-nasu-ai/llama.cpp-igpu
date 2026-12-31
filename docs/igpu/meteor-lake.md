@@ -683,6 +683,24 @@ tg (it runs one op at a time). The loads were half of the gain, the table the ot
 was slower than the table per value. lavapipe: MUL_MAT_ID mxfp4 99/99 (forced on); a wrong shift and a wrong decode
 constant fail 48 cases; the decode compared offline with kvalues_mxfp4 for every code and int8 activation: 0 errors.
 
+### MMVQ for Q2_0, IQ3_XXS and IQ2_XS
+
+The three types had no measurement on Meteor Lake and stayed on the fp16 mat-vec. `mtl-mmvq-probe.ps1` and
+`mtl-mmvq-check.ps1` (probe build c7d31b01b, `GGML_VK_PROBE_XE1_MMVQ=<types>` turned MMVQ on per type; driver
+32.0.101.9150), perf logger medians over 96 token graphs, tg128 5 rounds of `-r 5` alternating, KLD at `-ub 1`
+against CPU logits (6 chunks), fp16 -> MMVQ:
+
+| model | GPU ms per token | mat-vec of the type, us per call | tg128 t/s | mean KLD |
+|---|---|---|---|---|
+| Ternary Bonsai 2.5 27B Q2_0 (dense) | 167.8 -> 138.4 (0.824x) | m=17408 k=5120 512.7 -> 398.4, output 7,012 -> 5,561 | 6.03 -> 7.31 (1.212x) | 0.000069 -> 0.000132 |
+| Qwen3.6-35B-A3B UD-IQ3_XXS (MoE down) | 51.3 -> 58.2 (1.135x) | 103.0 -> 112.1 (first run 103.1 -> 91.3) | 19.84 -> 20.65 (1.041x; first run 1.014x) | 0.0101 -> 0.0119 |
+
+Q2_0 now takes MMVQ for dense matmuls (its MoE is not measured). IQ3_XXS stays on fp16: the two runs disagree on the
+per-call time, tg128 is within the noise and the KLD is higher (about 2 standard errors). The UD-IQ2_XXS / UD-IQ3_XXS
+quants of Qwen3.6 hold no IQ2_XS tensor (UD-IQ2_XXS: gate / up IQ2_XXS, down IQ2_S / IQ3_S), and the IQ2_XS file
+tried did not load (`error loading model vocabulary`), so IQ2_XS is still not measured. test-backend-ops with the
+switch on for all three: MUL_MAT 173/173, MUL_MAT_ID 106/106.
+
 ## Rebase onto d6d4bb970: runtime shader compile (Meteor Lake)
 
 `rebase1-check.ps1`, 2026-12-27, driver 32.0.101.9150: igpu b1bb8a5f0 (on upstream d6d4bb970, #33639, shaders compiled

@@ -55,7 +55,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Token generation, Xe2 + Windows driver | MMVQ for every type that has it (upstream: Q2_K/Q3_K/Q6_K only), tuned rows per workgroup (Q6_K: 4); dense Q3_K with one subgroup and 2 rows instead of the large workgroup (Gemma-4 31B tg +2.7%), dense IQ3_S / IQ3_XXS 4 rows instead of 8 (Qwen3.8-27B tg +2.1%); IQ3_S MoE 4 rows instead of 16 (Gemma-4 26B-A4B tg +3%, Qwen4-35B-A3B UD-IQ3_S +1.5%) | measured on Lunar Lake |
 | Token generation, IQ2_S / IQ3_S | MMVQ reads the grid tables from a small storage buffer instead of copying them into shared memory in every workgroup (token generation launches many small workgroups); `GGML_VK_MMVQ_IQ_SHMEM=1` selects the shared memory copy, kept bit-packed (IQ2_S 8 KiB -> 2 KiB, IQ3_S 2 KiB -> 1 KiB) | measured on Lunar Lake |
 | Token generation, Qwen3.5/3.6 and other delta-net models | when a ubatch reads its single recurrent state from the cell it writes back to (one sequence), use a view of that cell instead of gathering a copy with `GET_ROWS` (graph change, all backends) | measured on Lunar Lake |
-| Token generation, Xe-LPG iGPU + Windows driver | MMVQ per type: Q2_K, Q3_K, Q4_K, Q5_K, IQ2_XXS, IQ2_S, IQ4_XS, IQ3_S for k < 2048, MXFP4 MoE, dense Q8_0 and dense Q6_K (4 rows) with the large workgroup; fp16 for the rest (upstream: fp16 for every type) | measured on Meteor Lake |
+| Token generation, Xe-LPG iGPU + Windows driver | MMVQ per type: Q2_K, Q3_K, Q4_K, Q5_K, IQ2_XXS, IQ2_S, IQ4_XS, IQ3_S for k < 2048, MXFP4 MoE, dense Q8_0 and dense Q6_K (4 rows) with the large workgroup, dense Q2_0 (Ternary Bonsai 2.5 27B tg128 6.03 -> 7.31 t/s); fp16 for the rest (upstream: fp16 for every type) | measured on Meteor Lake |
 | Token generation, Xe-LPG and Xe2, MXFP4 MoE (gpt-oss) | the mat-vec reads one 17-byte block per lane as 5 aligned words (shifted) instead of single bytes, and decodes the E2M1 codes with integer arithmetic instead of a shared-memory table; 48 -> 59 GB/s, gpt-oss-20b tg128 +21%. Also on Xe2: tg128 +15%. `GGML_VK_MXFP4_MMVQ_WORD=0` turns it off | measured on Meteor Lake and Lunar Lake |
 | Prefill, Xe2 (f16 XMX matmul), IQ3_S / IQ3_XXS | upstream #34104 dequantizes 8 values per load (`LOAD_VEC_A=8`); the fork builds these two types with 4 again. Gemma-4 26B-A4B IQ3_S MoE gate_up per call 8,679 -> 7,305 us (b1bb8a5f0: 7,394), pp512 +1.3%, Qwen3.6 UD-IQ3_S and UD-IQ2_XXS +1.2-1.3%. Meteor Lake runs MMQ for them | measured on Lunar Lake |
 | Token generation, MoE models, Intel | upstream fuses the MoE down projection with the expert sum (MOE_DOWN_SUM, #33745), a kernel without integer dot; where MMVQ would run the down projection the fusion is skipped (Meteor Lake tg128, plain port -> skipped: Qwen3-Coder-30B-A3B 8.8 -> 31.9, gpt-oss-20b 19.7 -> 27.2 t/s, two sessions). `GGML_VK_MOE_FUSE_MMVQ=1` keeps the fusion | measured on Meteor Lake |
@@ -156,6 +156,8 @@ Meteor Lake, the same epilogue in the MMQ and register / int8 stores: Gemma-4 pp
 gpt-oss-20b pp512 / pp2048 0.947x / 0.938x, Qwen3-Coder 0.936x / 0.958x, Qwen3.6 pp2048 0.955x; KLD 0 on all four.
 Meteor Lake, dense Q5_0 on the register matmul: gpt-oss-20b pp512 / pp2048 GPU ms per graph 1,387.9 -> 1,313.6 (0.946x) /
 4,000.7 -> 3,735.3 (0.934x), its Q5_0 matmuls 2.0-2.3x faster; KLD against CPU logits 0.005700 (MMQ 0.005490).
+Meteor Lake, dense Q2_0 with MMVQ: Ternary Bonsai 2.5 27B tg128 6.03 -> 7.31 t/s (1.21x), KLD at `-ub 1` 0.000132
+(fp16 mat-vec 0.000069).
 
 Changes since 2026-12-04:
 

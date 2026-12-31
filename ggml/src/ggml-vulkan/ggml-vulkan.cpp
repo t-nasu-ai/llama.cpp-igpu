@@ -9778,7 +9778,9 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
             // IQ3_S at k=2816 (Gemma4 26B-A4B gate_up) and IQ4_NL MoE: no shape beat fp16 in tg128.
             // Q8_0 / Q6_K dense: faster with the large workgroup; their MoE stays on fp16 (not measured).
             // IQ2_XXS: Qwen3.6-35B-A3B UD-IQ2_XXS tg128 18.55 -> 19.70 t/s with GGML_VK_FORCE_MMVQ=1 (4 rounds).
-            // IQ2_XS / IQ3_XXS are not measured here yet.
+            // Q2_0 dense: Ternary Bonsai 2.5 27B tg128 6.03 -> 7.31 t/s (5 rounds, driver 32.0.101.9150).
+            // IQ3_XXS MoE: two runs disagree (down 103 -> 91 / 112 us per call), tg128 within noise; stays fp16.
+            // IQ2_XS is not measured here yet.
             // GGML_VK_XE1_MMVQ_LEGACY=1 restores the previous behavior (fp16 for every type).
             switch (src0_type) {
             case GGML_TYPE_Q2_K:
@@ -9795,6 +9797,7 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
                 return id;
             case GGML_TYPE_Q8_0:
             case GGML_TYPE_Q6_K:
+            case GGML_TYPE_Q2_0:
                 return !id;
             default:
                 return false;
