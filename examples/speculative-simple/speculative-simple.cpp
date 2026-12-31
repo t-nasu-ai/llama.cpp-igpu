@@ -167,6 +167,13 @@ int main(int argc, char ** argv) {
 
     const auto t_dec_start = ggml_time_us();
 
+    // probe: LLAMA_PROBE_STEP=1, wall time per phase of a step
+    const bool probe = getenv("LLAMA_PROBE_STEP") != nullptr;
+    double pr_draft = 0, pr_tgt = 0, pr_proc = 0, pr_sample = 0, pr_rest = 0;
+    int64_t pr_steps = 0;
+    int64_t pr_t = ggml_time_us();
+    auto pr_lap = [&](double & acc) { const int64_t t = ggml_time_us(); acc += (t - pr_t) / 1000.0; pr_t = t; };
+
     while (true) {
         // generate or reuse draft tokens
         //
@@ -201,7 +208,9 @@ int main(int argc, char ** argv) {
                 /* .prompt     = */ &prompt_tgt,
                 /* .result     = */ &draft, // output
             };
+            if (probe) { pr_lap(pr_rest); }
             common_speculative_draft(spec);
+            if (probe) { pr_lap(pr_draft); }
 
             // save a checkpoint of the target context before evaluating the draft
             // this allows us to restore the state if partial draft acceptance occurs
@@ -237,7 +246,9 @@ int main(int argc, char ** argv) {
             }
 
 
+            if (probe) { pr_lap(pr_rest); }
             llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch_tgt.get());
+            if (probe) { pr_lap(pr_tgt); }
         }
 
         // feed the batch to the speculative implementation(s) - this drives the draft model, MTP, Eagle3, etc.
@@ -245,6 +256,7 @@ int main(int argc, char ** argv) {
             LOG_ERR("%s", "failed to process speculative batch\n");
             break;
         }
+        if (probe) { pr_lap(pr_proc); }
 
         // only save the sampler sampler state if we use checkpoints
         common_sampler_ptr smpl_save;
@@ -263,6 +275,7 @@ int main(int argc, char ** argv) {
         // disagrees with the draft
         //
         auto ids = common_sampler_sample_and_accept_n(smpl.get(), ctx_tgt, draft);
+        if (probe) { pr_lap(pr_sample); pr_steps++; }
 
         //LOG_DBG("ids: %s\n", string_from(ctx_tgt, ids).c_str());
 
@@ -349,6 +362,14 @@ int main(int argc, char ** argv) {
     }
 
     auto t_dec_end = ggml_time_us();
+
+    if (probe) {
+        pr_lap(pr_rest);
+        const double n = pr_steps > 0 ? (double) pr_steps : 1.0;
+        fprintf(stderr, "probe-step steps=%lld | ms total: draft %.1f target_decode %.1f spec_process %.1f sample %.1f rest %.1f | ms per step: draft %.3f target_decode %.3f spec_process %.3f sample %.3f rest %.3f\n",
+            (long long) pr_steps, pr_draft, pr_tgt, pr_proc, pr_sample, pr_rest,
+            pr_draft / n, pr_tgt / n, pr_proc / n, pr_sample / n, pr_rest / n);
+    }
 
     const int n_input = inp.size();
 

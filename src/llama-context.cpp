@@ -20,6 +20,19 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <map>
+#include <cstdlib>
+
+// probe: LLAMA_PROBE_STEP=1 prints host time per context at exit
+struct llama_probe_acc {
+    double decode = 0, build = 0, inputs = 0, compute = 0, evwait = 0, sync = 0, nextn = 0;
+    int64_t n_decode = 0, n_ubatch = 0, n_build = 0, n_sync = 0, n_nextn = 0, splits = 0;
+};
+static bool llama_probe_on() { static const bool v = getenv("LLAMA_PROBE_STEP") != nullptr; return v; }
+static std::map<const void *, llama_probe_acc> & llama_probe_map() { static std::map<const void *, llama_probe_acc> m; return m; }
+#define LLAMA_PROBE_T0(v) const int64_t v = llama_probe_on() ? ggml_time_us() : 0
+#define LLAMA_PROBE_ADD(field, t0) do { if (llama_probe_on()) { llama_probe_map()[this].field += (ggml_time_us() - (t0)) / 1000.0; } } while (0)
+#define LLAMA_PROBE_CNT(field) do { if (llama_probe_on()) { llama_probe_map()[this].field++; } } while (0)
 #include <string>
 #include <unordered_map>
 
@@ -704,6 +717,16 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    if (llama_probe_on() && llama_probe_map().count(this)) {
+        const auto & a = llama_probe_map()[this];
+        const double n = a.n_decode > 0 ? (double) a.n_decode : 1.0;
+        fprintf(stderr, "probe-step ctx=%s decodes=%lld ubatches=%lld builds=%lld splits=%lld syncs=%lld nextn=%lld | ms total: decode %.1f build %.1f inputs %.1f compute %.1f evwait %.1f sync %.1f nextn %.1f | ms per decode: decode %.3f build %.3f inputs %.3f compute %.3f evwait %.3f\n",
+            cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "mtp" : "tgt",
+            (long long) a.n_decode, (long long) a.n_ubatch, (long long) a.n_build, (long long) a.splits, (long long) a.n_sync, (long long) a.n_nextn,
+            a.decode, a.build, a.inputs, a.compute, a.evwait, a.sync, a.nextn,
+            a.decode / n, a.build / n, a.inputs / n, a.compute / n, a.evwait / n);
+    }
+
     // the MoE cache reads its counters from the devices
     moe_cache.reset();
 
@@ -1241,7 +1264,12 @@ void llama_context::synchronize() {
         return;
     }
 
-    ggml_backend_sched_synchronize(sched.get());
+    {
+        LLAMA_PROBE_T0(t_sync0);
+        ggml_backend_sched_synchronize(sched.get());
+        LLAMA_PROBE_ADD(sync, t_sync0);
+        LLAMA_PROBE_CNT(n_sync);
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -2198,6 +2226,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf_res_prev_active = nullptr;
         res->reset();
 
+        LLAMA_PROBE_T0(t_build0);
+        LLAMA_PROBE_CNT(n_build);
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
@@ -2229,11 +2259,13 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
 
         gf_res_prev_active = res;
+        LLAMA_PROBE_ADD(build, t_build0);
     }
 
     // set the input data for the input tensors
     {
         //const auto t_start_us = ggml_time_us();
+        LLAMA_PROBE_T0(t_in0);
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         // the previous graph may still read the device input
@@ -2241,11 +2273,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             ggml_backend_sched_synchronize(sched.get());
         }
         res->set_inputs(&ubatch);
+        LLAMA_PROBE_ADD(inputs, t_in0);
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    LLAMA_PROBE_T0(t_cmp0);
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    LLAMA_PROBE_ADD(compute, t_cmp0);
+    LLAMA_PROBE_CNT(n_ubatch);
+    if (llama_probe_on()) {
+        llama_probe_map()[this].splits += ggml_backend_sched_get_n_splits(sched.get());
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2725,6 +2764,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     int64_t n_tokens_prev  = 0;
 
     // ordering for the layer input device buffer
+    LLAMA_PROBE_T0(t_ev0);
     llama_context * inject_src     = has_embd_row ? cparams.ctx_other : nullptr;
     ggml_backend_t  inject_backend = nullptr;
     if (inject_src) {
@@ -2757,6 +2797,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
+    LLAMA_PROBE_ADD(evwait, t_ev0);
 
     do {
         const auto & ubatch = mctx->get_ubatch();
@@ -5249,7 +5290,14 @@ bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
 }
 
 bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, float * out) {
-    return ctx->get_h_nextn_rows(row0, n_rows, out);
+    const int64_t t0 = llama_probe_on() ? ggml_time_us() : 0;
+    const bool ok = ctx->get_h_nextn_rows(row0, n_rows, out);
+    if (llama_probe_on()) {
+        auto & acc = llama_probe_map()[ctx];
+        acc.nextn += (ggml_time_us() - t0) / 1000.0;
+        acc.n_nextn++;
+    }
+    return ok;
 }
 
 bool llama_set_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, const float * data) {
@@ -5691,7 +5739,16 @@ void llama_opt_epoch(
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {
     switch (type) {
         case LLAMA_PROCESS_TYPE_ENCODE: return ctx->encode(*batch);
-        case LLAMA_PROCESS_TYPE_DECODE: return ctx->decode(*batch);
+        case LLAMA_PROCESS_TYPE_DECODE: {
+            const int64_t t0 = llama_probe_on() ? ggml_time_us() : 0;
+            const int32_t rc = ctx->decode(*batch);
+            if (llama_probe_on()) {
+                auto & acc = llama_probe_map()[ctx];
+                acc.decode += (ggml_time_us() - t0) / 1000.0;
+                acc.n_decode++;
+            }
+            return rc;
+        }
     }
     return -1;
 }
