@@ -19,6 +19,9 @@
 // DPS*s.. over the block.
 // KV_Q8: K and V are q8_0 (34-byte blocks: f16 scale, 32 x int8), read as 16-bit words: an 8-dim chunk is the scale
 // and 4 words. Strides nb11 / nb21 are then in 16-bit words.
+// KV_ROWS: key j of batch b is cache cell rows[b * KV + j] (the K/V row lists of ggml_flash_attn_ext_rows); cells
+// outside [0, n_kv_cache) are masked.
+// Blocks of BC keys that no query of the workgroup sees are skipped (the mask is scanned once at the start).
 
 #ifndef HSZ
 #define HSZ 128
@@ -41,6 +44,9 @@ layout (binding = 2) readonly buffer V {uvec4 data_v4[];};
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
 layout (binding = 4) readonly buffer S {float data_s[];};
 layout (binding = 5) writeonly buffer O {float data_o[];};
+#ifdef KV_ROWS
+layout (binding = 6) readonly buffer R {int data_rows[];};
+#endif
 
 layout (push_constant) uniform parameter {
     uint N;
@@ -96,6 +102,9 @@ shared float psh[BC][16];   // [key][query]
 shared float msh[SPG][16];
 shared float lsh[SPG][16];
 shared uint kmin_sh, kmax_sh;
+// visible blocks, one bit per block of BC keys; past MAXB32 * 32 blocks none are skipped
+#define MAXB32 64
+shared uint blk_sh[MAXB32];
 
 void unpack8(const uvec4 u, out float f[8]) {
     vec2 t;
@@ -127,6 +136,18 @@ void load_v8(const uint w, const uint c, out float f[8]) {
             float(uint16BitsToHalf(data_vq[b])), f);
 }
 #endif
+
+#define CEIL_DIV_U(a, b) (((a) + (b) - 1) / (b))
+
+// cache cell of key j of batch b
+uint kv_cell(const uint b, const uint j) {
+#ifdef KV_ROWS
+    const int r = data_rows[b * p.KV + j];
+    return r >= 0 && uint(r) < p.n_kv_cache ? uint(r) : 0u;
+#else
+    return j;
+#endif
+}
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -176,6 +197,10 @@ void main() {
         kmin_sh = 0xFFFFFFFFu;
         kmax_sh = 0;
     }
+    const bool blk_skip = CEIL_DIV_U(p.KV, BC) <= MAXB32 * 32 && p.nem2 <= 1;
+    for (uint i = tid; i < MAXB32; i += NT) {
+        blk_sh[i] = blk_skip ? 0u : 0xFFFFFFFFu;
+    }
     barrier();
     {
         uint kmin = 0xFFFFFFFFu, kmax = 0;
@@ -188,6 +213,9 @@ void main() {
                 if (!(isinf(m) && m < 0.0)) {
                     kmin = min(kmin, k);
                     kmax = max(kmax, k + 1);
+                    if (blk_skip) {
+                        atomicOr(blk_sh[(k / BC) / 32], 1u << ((k / BC) % 32));
+                    }
                 }
             }
         }
@@ -219,17 +247,21 @@ void main() {
 
     for (uint jb = jb0; jb < jb1; jb++) {
         const uint j0 = jb * BC;
+        // uniform in the workgroup
+        if (!none && (blk_sh[jb / 32] & (1u << (jb % 32))) == 0) {
+            continue;
+        }
 
         // S for keys KPS*s.., lane = query
         float sv[KPS];
         [[unroll]] for (uint jj = 0; jj < KPS; jj++) {
             sv[jj] = 0.0;
         }
-        const uint kj = j0 + KPS * s + lk;
+        const uint kj = kv_cell(b, min(j0 + KPS * s + lk, p.KV - 1));
 #ifdef KV_Q8
-        const uint kbase = k_off + min(kj, p.KV - 1) * p.nb11;
+        const uint kbase = k_off + kj * p.nb11;
 #else
-        const uint kbase = (k_off + min(kj, p.KV - 1) * p.nb11) / 8;
+        const uint kbase = (k_off + kj * p.nb11) / 8;
 #endif
         for (uint dcc = 0; dcc < HS8 / SCH; dcc++) {
             float kf[8];
@@ -290,7 +322,7 @@ void main() {
             o[d] *= alpha;
         }
         for (uint kk = 0; kk < BC / PK; kk++) {
-            const uint vj = min(j0 + PK * kk + vk, p.KV - 1);
+            const uint vj = kv_cell(b, min(j0 + PK * kk + vk, p.KV - 1));
             float vf[8];
 #ifdef KV_Q8
             load_v8(v_off + vj * p.nb21, PCH * s + vc, vf);
