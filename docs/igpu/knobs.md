@@ -87,6 +87,9 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
 
 - `LLAMA_GPT_OSS_DOWN_F16ACC=1` (read by llama.cpp, not the backend): gpt-oss MoE down projection without the f32
   accumulator request (old behavior; nan on Lunar Lake)
+- `LLAMA_QSA_PROMPT_ROWS=1` (read by llama.cpp): Qwen4 prompts attend through the K/V row lists again instead of the
+  n_kv-wide mask (one sequence; Lunar Lake pp512 at depth 8192 0.65x). `LLAMA_KV_ROWS_DISABLE=1` (upstream) takes the
+  mask for decode too (tg at depth 32768 0.83x on Lunar Lake)
 
 PowerShell keeps environment variables for the whole session: remove them (`Remove-Item Env:NAME`) before
 measuring a baseline.

@@ -1428,3 +1428,26 @@ The new tile is slower for the f16 shader (`test-backend-ops perf`), so only the
 Without flash attention, with f16 K/V the KQ and KQV products are ordinary matmuls. In an earlier run of the release
 build at the same depths, token generation (tg64) was also no slower with `-fa 0` and f16 K/V: 14.6/12.5 vs 12.6/12.2 t/s
 for `-fa 1` q8_0. `-fa 0` with only K in q8_0 was slow for token generation (7.9/8.7 t/s).
+
+## Qwen4 prompts: n_kv-wide mask instead of row lists (Meteor Lake)
+
+See lunar-lake.md for the cause. `mtl-qwen4-deep.ps1` (dd5be39c6): at depth 32768 the pp512 graph takes 3,797 ms, the
+attention over the row lists 2,072 ms of it (54.6%), at depth 0 81 ms; decode at 32768 92.5 ms per token, attention,
+top-k and indexer 9.2 ms. An f16 cache does not help (`mtl-qwen4-kv.ps1`: pp512 0.945x, attention 2,018 -> 2,108 ms),
+nor `GGML_VK_GDN_COPY_V=512` (pp1024 / pp2048 0.971x / 0.977x; the Meteor Lake default stays off). llama-server log of
+an agent session (`server-log-check.ps1`, 14 requests at 30-45k tokens): only the first request processed its whole
+prompt, the others 41-1,628 new tokens (95-99% from the cache), prompt processing 24% of the time.
+
+Prompts with the n_kv-wide mask, decode with the lists (`qwen4-qsa-mask.ps1`, 6c64bdd46, 2 rounds, -b 2048 -ub 512):
+
+| test | lists (before) | prompts with the mask | mask for all |
+|---|---|---|---|
+| pp512 d0 | 304.8 | 295.2 (0.969x) | 313.2 |
+| pp512 d8192 | 155.8 | 223.0 (1.432x) | 225.8 |
+| pp512 d32768 | 114.9 | 138.9 (1.208x) | 136.2 |
+| tg64 d0 | 15.08 | 14.46 | 15.41 |
+| tg64 d8192 | 14.37 | 11.86 | 13.54 |
+| tg64 d32768 | 13.50 | 13.36 | 13.45 |
+
+tg64 at depth 8192 with the change: 10.30 and 13.42 in the two rounds (the lists 13.94 / 14.80); decode runs the same
+graph as before, so the first round is taken as noise. pp512 at depth 0 0.969x: 311.1 and 279.3 in the two rounds.

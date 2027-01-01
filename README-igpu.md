@@ -62,6 +62,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Prefill, MoE, Xe2 (f16 XMX matmul) | the MUL with the router weights after the MoE down projection runs in the store of the MUL_MAT_ID matmul (`mul_mm.comp`; upstream fuses it only into the mat-vec path), also with Gemma-4's per-expert scale, which then needs no separate pass; same result to the bit. GPU time per graph Gemma-4 26B-A4B pp512 / pp1024 -8% / -10%, Qwen3.6-35B-A3B -7% / -4%, Qwen3-Coder-30B-A3B -5% / -2%; gpt-oss's expert biases (ADD_ID after gate, up and down) are added in the same store, gpt-oss-20b pp512 / pp1024 / pp2048 -3% / -7% / -8%. `GGML_VK_NO_MOE_W_FUSE=1` turns it off | measured on Lunar Lake |
 | Prefill, MoE, Xe-LPG (MMQ, register / int8 kernels) | the same epilogue (router weights, per-expert scale, ADD_ID biases) in the MUL_MAT_ID store of `mul_mmq.comp` and `mul_mmq_reg_id.comp`. GPU time per graph Gemma-4 26B-A4B pp512 -6%, Qwen3-Coder pp512 / pp2048 -6% / -4%, Qwen3.6 pp512 / pp2048 -1% / -5%, gpt-oss-20b -5% / -6% | measured on Meteor Lake |
 | Token generation, MMVQ | optional lane split: several rows per subgroup, a few lanes per row (`GGML_VK_MMVQ_LANES`); on by default only for IQ3_S MoE on Xe2 (8 lanes per row) | measured on Lunar Lake |
+| Qwen4 (QSA sparse attention) prefill, one sequence | since the rebase onto b13725 a prompt attended through row lists of the picked cells, one list per 8 tokens sized for 8 selections: mostly padding, which the Vulkan flash attention reads anyway (Lunar Lake pp512 at depth 8192 fell from about 410 to 270 t/s). Prompts now take the n_kv-wide mask of the builds up to b13418; decode and MTP drafts keep the lists (faster there at depth 32768). pp512 at depth 8192 / 32768: Lunar Lake 1.55x / 1.34x, Meteor Lake 1.43x / 1.21x; tg within the noise. `LLAMA_QSA_PROMPT_ROWS=1` keeps the lists for prompts (graph change, all backends) | measured on Meteor Lake and Lunar Lake |
 
 Upstream already has integer dot MMQ for Q2_K..Q6_K, Q4_0/Q4_1/Q5_x/Q8_0, IQ1_S/IQ1_M, IQ2_XXS/IQ2_XS/IQ2_S, IQ3_S, IQ4_XS and MXFP4.
 
@@ -158,6 +159,9 @@ Meteor Lake, dense Q5_0 on the register matmul: gpt-oss-20b pp512 / pp2048 GPU m
 4,000.7 -> 3,735.3 (0.934x), its Q5_0 matmuls 2.0-2.3x faster; KLD against CPU logits 0.005700 (MMQ 0.005490).
 Meteor Lake, dense Q2_0 with MMVQ: Ternary Bonsai 2.5 27B tg128 6.03 -> 7.31 t/s (1.21x), KLD at `-ub 1` 0.000132
 (fp16 mat-vec 0.000069).
+Qwen4-35B-A3B UD-IQ4_NL prompts with the n_kv-wide mask instead of the row lists (the b13725 rebase had made them
+slower; `qwen4-qsa-mask.ps1`, 2 rounds, -b 2048 -ub 512): pp512 at depth 0 / 8192 / 32768 Lunar Lake 512 / 272 / 205 ->
+528 / 422 / 274 t/s, Meteor Lake 305 / 156 / 115 -> 295 / 223 / 139; tg64 within the noise.
 
 Changes since 2026-12-04:
 

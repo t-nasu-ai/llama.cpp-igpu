@@ -800,6 +800,32 @@ sets `GGML_VK_MOE_FUSE_MMVQ=1`). Mean KLD:
 No nan; every fork run is within 1-2 standard errors of its fork-off run. Prefill fork and fork off are identical for
 Qwen3-Coder and gpt-oss (the prefill runs the XMX matmul, the fork's switches do not touch it).
 
+## Qwen4 prompts: n_kv-wide mask instead of row lists (Lunar Lake)
+
+The prefill of Qwen4-35B-A3B UD-IQ4_NL got slower between the releases igpu-b13418 and igpu-b13899 (the rebase onto
+b13725), `lunar-pp-releases.ps1` (release zips, -b 2048 -ub 512, 2 rounds), pp512 at depth 0 / 8192: b13105 487 / 405,
+b13418 512 / 411, b13899 498 / 268, b13907 511 / 274 t/s. Per op at pp2048 depth 0 only the attention grew (b13105
+73 ms, b13907 652 ms for the 4 ubatches). Since b13725 the QSA layers attend through row lists (ggml_flash_attn_ext_rows):
+one list per 8 tokens, sized n_group * pad(n_sel, 256) = 18432 cells, while the union of 8 selections is at most n_kv
+cells (2048 at depth 2048) plus the tails; the rest is padding, masked, which the kernels read anyway.
+
+`LLAMA_KV_ROWS_DISABLE=1` (the n_kv-wide mask for everything, as up to b13418), b13907: pp512 at depth 0 / 8192 /
+32768 1.027x / 1.647x / 1.317x, tg64 1.033x / 0.998x / 0.832x. So prompts now take the mask with one sequence and
+decode keeps the lists (`qwen4-qsa-mask.ps1`, 6c64bdd46, 2 rounds):
+
+| test | lists (before) | prompts with the mask | mask for all |
+|---|---|---|---|
+| pp512 d0 | 511.7 | 528.2 (1.032x) | 526.3 |
+| pp512 d8192 | 272.4 | 421.6 (1.548x) | 420.5 |
+| pp512 d32768 | 205.4 | 274.4 (1.336x) | 276.3 |
+| tg64 d0 | 20.0 | 23.1 | 23.5 |
+| tg64 d8192 | 21.2 | 21.4 | 21.4 |
+| tg64 d32768 | 19.9 | 20.3 | 18.8 |
+
+With several sequences the lists stay (they skip the other sequences' cells of a unified cache).
+`LLAMA_QSA_PROMPT_ROWS=1` restores the lists for prompts. A kernel that stops at the list's padding would let the lists
+win for prompts too.
+
 ## What the profiles say (Lunar Lake, tg)
 
 - Large dense mat-vecs (lm_head, big FFNs) reach about 100 GB/s of the ~136 GB/s theoretical bandwidth.
