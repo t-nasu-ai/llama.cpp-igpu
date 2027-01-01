@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <cstdlib>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -884,11 +885,18 @@ public:
     // the query tile of the flash attention kernels
     // every graph takes the lists, at any cache size: a graph of another shape replaces the reserved allocation, and
     // the growing graphs of a prompt then re-plan it at every ubatch
+    // with one sequence a prompt takes the n_kv-wide mask: a list holds 8 selections, mostly padding, and the Vulkan
+    // kernels read all of it (Lunar Lake pp512 at depth 8192 / 32768: 1.65x / 1.32x; decode keeps the lists, 1.2x at
+    // 32768). LLAMA_QSA_PROMPT_ROWS=1 keeps the lists for prompts
     static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
+        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
+            return 1;
+        }
+        static const bool prompt_rows = getenv("LLAMA_QSA_PROMPT_ROWS") != nullptr;
+        return cparams.n_seq_max == 1 && !prompt_rows ? 0 : 8;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
