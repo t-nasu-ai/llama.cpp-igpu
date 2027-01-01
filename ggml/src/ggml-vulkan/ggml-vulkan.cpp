@@ -13363,6 +13363,25 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                               mask_n_head_log2, m0, m1,
                                               gqa_ratio, split_kv, split_k };
 
+    // probe: GGML_VK_PROBE_FA_LOG=1 prints the path of each new FA shape once
+    static const bool probe_fa_log = getenv("GGML_VK_PROBE_FA_LOG") != nullptr;
+    if (probe_fa_log) {
+        static std::mutex probe_mtx;
+        static std::set<std::string> probe_seen;
+        char key[320];
+        snprintf(key, sizeof(key), "KV %u nek1 %lld neq1 %lld neq2 %lld nek2 %lld neq3 %lld K %s V %s mask %d rows %d",
+                 KV, (long long) nek1, (long long) neq1, (long long) neq2, (long long) nek2, (long long) neq3,
+                 ggml_type_name(k->type), ggml_type_name(v->type), mask != nullptr, kv_rows != nullptr);
+        std::lock_guard<std::mutex> lock(probe_mtx);
+        if (probe_seen.insert(key).second) {
+            fprintf(stderr, "probe-fa %s | path %d Br %u Bc %u split_k %u split_kv %u gqa %u N %u | mask_opt %d use_kv_rows %d rows_compact %d "
+                    "dequant_cache %d use_dequant_kv %d compact_kv %d lpg %d xe_fa %d xe_dec %d sparse %d f32acc %d flags 0x%x\n",
+                    key, (int) tuning_params.path, Br, Bc, split_k, split_kv, gqa_ratio, N, (int) use_mask_opt, (int) use_kv_rows,
+                    (int) rows_compact, (int) dequant_cache, (int) use_dequant_kv, (int) compact_kv, (int) use_lpg_fa, (int) xe_fa_opt,
+                    (int) xe_fa_decode, (int) use_sparse, (int) f32acc, (unsigned) fa_pipeline_state.flags);
+        }
+    }
+
     if (use_lpg_fa && !xe_fa_opt) {
         vk_flash_attn_push_constants pcl = pc;
         pcl.N = (uint32_t)neq1;

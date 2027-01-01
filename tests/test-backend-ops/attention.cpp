@@ -656,10 +656,15 @@ struct test_flash_attn_ext_kv_rows : public test_case {
     const bool empty_slice;
     const bool v_is_view_of_k;
     const bool widening;    // query j of a slice sees only the first (j+1)/nb of its list
+    const int64_t n_live;   // QSA pattern when > 0: n_live cells, then padding; each query keeps n_keep of them
+    const int64_t n_keep;
 
     std::vector<int32_t> rows;
 
     std::string vars() override {
+        if (n_live > 0) {
+            return VARS_TO_STR10(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, n_live, n_keep);
+        }
         return VARS_TO_STR11(hs, nh, gqa, n_cells, kv, nb, n_slices, type_KV, empty_slice, v_is_view_of_k, widening);
     }
 
@@ -677,9 +682,9 @@ struct test_flash_attn_ext_kv_rows : public test_case {
 
     test_flash_attn_ext_kv_rows(int64_t hs = 256, int64_t nh = 2, int64_t gqa = 8, int64_t n_cells = 2048, int64_t kv = 512,
                                 int64_t nb = 8, int64_t n_slices = 4, ggml_type type_KV = GGML_TYPE_F16, bool empty_slice = false, bool v_is_view_of_k = false,
-                                bool widening = false)
+                                bool widening = false, int64_t n_live = 0, int64_t n_keep = 0)
         : hs(hs), nh(nh), gqa(gqa), n_cells(n_cells), kv(kv), nb(nb), n_slices(n_slices), type_KV(type_KV), empty_slice(empty_slice), v_is_view_of_k(v_is_view_of_k),
-          widening(widening) {}
+          widening(widening), n_live(n_live), n_keep(n_keep) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_slices);
@@ -721,7 +726,8 @@ struct test_flash_attn_ext_kv_rows : public test_case {
                 order[i] = i;
             }
             std::shuffle(order.begin(), order.end(), gen);
-            const int64_t n_used = std::min<int64_t>(n_cells, kv - (s*37) % std::max<int64_t>(1, kv/2));
+            const int64_t n_used = n_live > 0 ? std::min<int64_t>({n_cells, kv, n_live}) :
+                                   std::min<int64_t>(n_cells, kv - (s*37) % std::max<int64_t>(1, kv/2));
             for (int64_t i = 0; i < n_used; ++i) {
                 rows[s*kv + i] = order[i];
             }
@@ -736,6 +742,29 @@ struct test_flash_attn_ext_kv_rows : public test_case {
             } else if (strcmp(t->name, "m") == 0) {
                 std::vector<float> f(ggml_nelements(t));
                 std::uniform_real_distribution<float> dis(-1.0f, 1.0f);
+                if (n_live > 0) {
+                    // each query keeps n_keep random cells of the live part
+                    std::vector<int64_t> idx;
+                    for (int64_t s = 0; s < n_slices; ++s) {
+                        int64_t live = 0;
+                        while (live < kv && rows[s*kv + live] >= 0) {
+                            live++;
+                        }
+                        for (int64_t j = 0; j < nb; ++j) {
+                            idx.resize(live);
+                            for (int64_t i = 0; i < live; ++i) {
+                                idx[i] = i;
+                            }
+                            std::shuffle(idx.begin(), idx.end(), gen);
+                            for (int64_t i = 0; i < kv; ++i) {
+                                f[(s*nb + j)*kv + i] = -INFINITY;
+                            }
+                            for (int64_t i = 0; i < std::min(live, n_keep); ++i) {
+                                f[(s*nb + j)*kv + idx[i]] = dis(gen);
+                            }
+                        }
+                    }
+                } else
                 for (int64_t s = 0; s < n_slices; ++s) {
                     for (int64_t j = 0; j < nb; ++j) {
                         for (int64_t i = 0; i < kv; ++i) {
@@ -2233,6 +2262,17 @@ void add_eval_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cas
 #endif
 
 void add_perf_cases_attention(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    // Qwen4 QSA prompt: 8 tokens per list of 18432, 2048 kept cells per token, the rest of the list padding
+    for (ggml_type t : {GGML_TYPE_Q8_0, GGML_TYPE_F16}) {
+        for (int64_t n_live : {2304, 8448, 18432}) {
+            test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33280, 18432, 8, 64, t, false, false, false, n_live, 2048));
+        }
+        test_cases.emplace_back(new test_flash_attn_ext_kv_rows(256, 2, 8, 33280, 2304, 8, 64, t, false, false, false, 2304, 2048));
+        // the same prompt with the n_kv-wide mask (random, not the QSA pattern)
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 33280, 512, true, false, 0, 0, GGML_PREC_F32, t, t));
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 8448, 512, true, false, 0, 0, GGML_PREC_F32, t, t));
+    }
 
     // Qwen3.8-Flash-Next pooled indexer prefill.
     test_cases.emplace_back(new test_lightning_indexer(128, 4, 1088, 1024, 1, 1, GGML_TYPE_F32));
