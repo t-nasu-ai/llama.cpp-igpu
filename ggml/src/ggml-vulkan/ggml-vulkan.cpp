@@ -5136,6 +5136,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // head size 64 (gpt-oss): 8 subgroups like 128
         ggml_vk_create_pipeline(device, device->pipeline_fa_lpg64, "flash_attn_lpg64", flash_attn_lpg64_len, flash_attn_lpg64_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
         ggml_vk_create_pipeline(device, device->pipeline_fa_lpg64_q8, "flash_attn_lpg64_q8", flash_attn_lpg64_q8_len, flash_attn_lpg64_q8_data, "main", 6, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
+        // K/V row lists, the list as binding 6
+        ggml_vk_create_pipeline(device, device->pipeline_fa_lpg_rows, "flash_attn_lpg_rows", flash_attn_lpg_rows_len, flash_attn_lpg_rows_data, "main", 7, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_lpg_q8_rows, "flash_attn_lpg_q8_rows", flash_attn_lpg_q8_rows_len, flash_attn_lpg_q8_rows_data, "main", 7, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_lpg256_rows, "flash_attn_lpg256_rows", flash_attn_lpg256_rows_len, flash_attn_lpg256_rows_data, "main", 7, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
+        ggml_vk_create_pipeline(device, device->pipeline_fa_lpg256_q8_rows, "flash_attn_lpg256_q8_rows", flash_attn_lpg256_q8_rows_len, flash_attn_lpg256_q8_rows_data, "main", 7, sizeof(vk_flash_attn_push_constants), {1, 1, 1}, {}, 1, false, true, 16);
     }
 
     for (uint32_t i = 0; i < p021_max_gqa_ratio; ++i) {
@@ -12709,7 +12714,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t lpg_q8_min_n = lpg_q8_env ? (uint32_t) atoi(lpg_q8_env) : lpg_q8_g <= 2 ? 64 : 32;
     const uint32_t q8_copy_n = xe_fa_supported_platform && xe_dec_q8 ? (uint32_t) xe_dec_max_n + 1 : 64;
     const bool kv_f8 = k->type == GGML_TYPE_F8_E4M3 && v->type == GGML_TYPE_F8_E4M3;
-    const bool use_dequant_kv = (fp8.mode == FA_FP8_NONE || kv_rows) &&
+    // GGML_VK_FA_NO_KV_COPY=1: K/V are read in place (as on Xe-LPG), to test those kernels on other devices
+    static const bool fa_no_kv_copy = getenv("GGML_VK_FA_NO_KV_COPY") != nullptr;
+    const bool use_dequant_kv = !fa_no_kv_copy && (fp8.mode == FA_FP8_NONE || kv_rows) &&
                                 ((dequant_cache || (((k_quant && v_quant) || kv_raw_strided) && neq1 >= (lpg_q8_cand ? lpg_q8_min_n : q8_copy_n))) &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 k_nel <= UINT32_MAX && v_nel <= UINT32_MAX &&
@@ -12960,7 +12967,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                             !compact_cell_major && nbk1 % 2 == 0 && nbv1 % 2 == 0 && nbk2 % 2 == 0 && nbv2 % 2 == 0 &&
                             nbk3 % 2 == 0 && nbv3 % 2 == 0 && ggml_vk_tensor_buffer_offset(ctx, k) % 2 == 0 &&
                             ggml_vk_tensor_buffer_offset(ctx, v) % 2 == 0;
-    const vk_pipeline lpg_pipeline = HSK == 64 && HSV == 64 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg64_q8 : ctx->device->pipeline_fa_lpg64) :
+    // row lists read directly (not through a compacted or f16 copy): the _rows variants, head size 128 / 256.
+    // GGML_VK_LPG_FA_ROWS=0 keeps them on the generic kernel
+    static const bool lpg_rows_off = getenv("GGML_VK_LPG_FA_ROWS") && atoi(getenv("GGML_VK_LPG_FA_ROWS")) == 0;
+    const bool lpg_rows = kv_rows && use_kv_rows && !use_dequant_kv && !lpg_rows_off;
+    const vk_pipeline lpg_pipeline = lpg_rows ?
+                                     (HSK == 128 && HSV == 128 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg_q8_rows : ctx->device->pipeline_fa_lpg_rows) :
+                                      HSK == 256 && HSV == 256 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg256_q8_rows : ctx->device->pipeline_fa_lpg256_rows) : nullptr) :
+                                     kv_rows ? nullptr :
+                                     HSK == 64 && HSV == 64 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg64_q8 : ctx->device->pipeline_fa_lpg64) :
                                      HSK == 128 && HSV == 128 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg_q8 : ctx->device->pipeline_fa_lpg) :
                                      HSK == 256 && HSV == 256 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg256_q8 : ctx->device->pipeline_fa_lpg256) :
                                      HSK == 512 && HSV == 512 ? (lpg_kv_q8d ? ctx->device->pipeline_fa_lpg512_q8 : ctx->device->pipeline_fa_lpg512) : nullptr;
@@ -12969,7 +12984,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // token 2 of 16 lanes are busy: 0.92-0.96x). A q8_0 cache read directly uses the same; through the copy, the copy's.
     static const char * lpg_min_env = getenv("GGML_VK_LPG_FA_MIN_N");
     const uint32_t lpg_min_n = lpg_min_env ? (uint32_t) atoi(lpg_min_env) : nek2 > 0 && neq2 / nek2 <= 2 ? 2 : 1;
-    const bool use_lpg_fa = lpg_pipeline && (lpg_kv_q8 || neq1 >= lpg_min_n) && !kv_rows && !use_sparse && (lpg_kv_f16 || lpg_kv_q8 || lpg_kv_q8d) &&
+    const bool use_lpg_fa = lpg_pipeline && (lpg_kv_q8 || neq1 >= lpg_min_n) && (!kv_rows || lpg_rows) && !use_sparse && (lpg_kv_f16 || lpg_kv_q8 || lpg_kv_q8d) &&
                             bias_bins == 0 && q->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
                             mask && mask->type == GGML_TYPE_F16 &&
                             (!sinks || sinks->type == GGML_TYPE_F32) && max_bias == 0.0f && logit_softcap == 0.0f && nek2 == nev2 && lpg_g > 0 &&
@@ -13400,9 +13415,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 ggml_vk_sync_buffers(ctx, subctx);
             }
             vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
-            ggml_vk_dispatch_pipeline(ctx, subctx, lp,
-                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf},
-                                        pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 * split_k });
+            if (lpg_rows) {
+                ggml_vk_dispatch_pipeline(ctx, subctx, lp,
+                                            {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, indices_buf},
+                                            pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 * split_k });
+            } else {
+                ggml_vk_dispatch_pipeline(ctx, subctx, lp,
+                                            {q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf},
+                                            pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 * split_k });
+            }
             ggml_vk_sync_buffers(ctx, subctx);
             // the reduce adds the sinks
             const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t)ne1, (uint32_t)ne2, (uint32_t)ne3, split_k, sinks != nullptr };
@@ -13411,9 +13432,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                         pc2, { (uint32_t)ne1, HSV, (uint32_t)(ne2 * ne3) });
             ctx->prealloc_split_k_need_sync = true;
         } else {
-            ggml_vk_dispatch_pipeline(ctx, subctx, lp,
-                                        {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf},
-                                        pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 });
+            if (lpg_rows) {
+                ggml_vk_dispatch_pipeline(ctx, subctx, lp,
+                                            {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, indices_buf},
+                                            pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 });
+            } else {
+                ggml_vk_dispatch_pipeline(ctx, subctx, lp,
+                                            {q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf},
+                                            pcl, { CEIL_DIV((uint32_t)neq1, tok_per_wg), (uint32_t)nek2, (uint32_t)neq3 });
+            }
         }
     } else if (xe_fa_opt) {
         uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));

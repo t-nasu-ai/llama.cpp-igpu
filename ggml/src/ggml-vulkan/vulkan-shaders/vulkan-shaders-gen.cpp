@@ -819,6 +819,11 @@ void process_shaders() {
     string_to_spv("flash_attn_lpg64_q8", "flash_attn_lpg.comp", {{"HSZ", "64"}, {"KV_Q8", "1"}});
     string_to_spv("flash_attn_lpg256_q8", "flash_attn_lpg.comp", {{"HSZ", "256"}, {"SPG", "16"}, {"KV_Q8", "1"}});
     string_to_spv("flash_attn_lpg512_q8", "flash_attn_lpg.comp", {{"HSZ", "512"}, {"SPG", "32"}, {"FA_BC", "128"}, {"KV_Q8", "1"}});
+    // K/V row lists (Qwen4 QSA)
+    string_to_spv("flash_attn_lpg_rows", "flash_attn_lpg.comp", {{"KV_ROWS", "1"}});
+    string_to_spv("flash_attn_lpg_q8_rows", "flash_attn_lpg.comp", {{"KV_Q8", "1"}, {"KV_ROWS", "1"}});
+    string_to_spv("flash_attn_lpg256_rows", "flash_attn_lpg.comp", {{"HSZ", "256"}, {"SPG", "16"}, {"KV_ROWS", "1"}});
+    string_to_spv("flash_attn_lpg256_q8_rows", "flash_attn_lpg.comp", {{"HSZ", "256"}, {"SPG", "16"}, {"KV_Q8", "1"}, {"KV_ROWS", "1"}});
     string_to_spv("cvt_iq2_s_w8", "cvt_iq_w8.comp", {{"DATA_A_IQ2_S", "1"}});
     string_to_spv("cvt_iq3_s_w8", "cvt_iq_w8.comp", {{"DATA_A_IQ3_S", "1"}});
     string_to_spv("cvt_mxfp4_w8", "cvt_mxfp4_w8.comp", {});
