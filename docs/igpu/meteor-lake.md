@@ -865,6 +865,26 @@ The verify row averages the 2-token graphs and the 15-20% of steps without a dra
 bandwidth. Sampling takes 48 ms for 257 tokens, so the rest is not the sampler; a step runs three `llama_decode`
 calls (verify, MTP update, draft) against one per token without drafting.
 
+Host side of a step (`mtl-mtp-host.ps1`, branch igpu-mtp-probe cca81dffb with wall-clock timers, counters reset
+after the prompt, Qwen3.6 n-max 1, 85.9 ms per step in this run):
+
+| phase | ms | what it is |
+|---|---|---|
+| target decode call | 10.2 | graph build 2.1 (rebuilt in 30% of the steps) and recording 8.0; the GPU starts at the first submit |
+| MTP update (`common_speculative_process`) | 61.6 | mostly the wait for the verify on the GPU |
+| sampling | 1.1 | |
+| draft decode call | 4.8 | the MTP graph is rebuilt and recorded; the GPU is idle |
+| draft sampling | 8.1 | mostly the wait for the draft graph on the GPU |
+
+The GPU is idle for about 13 ms of a step, most of it while the draft graph is built and recorded. The MTP context
+builds its graph at every decode (294 builds in 294 decodes): the update graph (2 tokens, no output) and the draft
+graph (1 token, output) alternate, and the two graph results of a context share one scheduler, so switching means
+a new split and allocation. The target graph is rebuilt when steps without a draft (1 token) alternate with 2-token
+steps. Qwen4 shows the same: draft decode call 7.2 ms, MTP update 88.5 ms. A graph and scheduler per batch shape
+would save an estimated 3-5 ms per step (4-6%); upstream PR 31156 (draft, graph arenas per topology with their own
+schedulers) does this, but it builds on newer upstream code and does not apply to this base, so it waits for the
+next rebase.
+
 ## Token generation with flash attention on Meteor Lake
 
 At long context the decode attention read the KV cache at about 11 GB/s (Qwen3.6, depth 16384: 16.6 of 66 ms per
