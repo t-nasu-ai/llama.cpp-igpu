@@ -885,6 +885,26 @@ would save an estimated 3-5 ms per step (4-6%); upstream PR 31156 (draft, graph 
 schedulers) does this, but it builds on newer upstream code and does not apply to this base, so it waits for the
 next rebase.
 
+A reduced draft LM head (upstream PR 31031, `--spec-draft-vocab`, on top of igpu in the test branch
+igpu-draft-vocab; `mtl-mtp-vocab.ps1`): the draft multiplies only the rows of a token list and scatters them into
+full-vocabulary logits. Lists of 32768 and 49152 ids from a 252k-token corpus (10 answers of the model, the docs and
+some code): about 9.2k ids came by frequency, the rest were the lowest unused ids. MTP n-max 1, 2 rounds, t/s
+against the full head:
+
+| model, list | Japanese | English | code |
+|---|---|---|---|
+| Qwen3.6 v32768 | 0.881x (accepted 102 -> 69) | 1.017x | 1.040x |
+| Qwen3.6 v49152 | 0.903x | 1.021x | 1.020x |
+| Qwen4 v32768 | 0.982x | 0.971x | 1.017x |
+| Qwen4 v49152 | 0.962x | 0.962x | 0.953x |
+
+Only 55-62% of the Japanese answer tokens were in the lists. Qwen3.6 English saves 2.5 ms per step (82.8 -> 80.3) of
+the 5.8 ms head; the scatter to the full vocabulary and the sampling over it stay. Qwen4 loses more in acceptance
+(English 106 -> 94) than it saves. The greedy text changes at near-ties ("used" -> "accessed"): the drafts change
+which steps verify 1 or 2 tokens, and the two paths round differently; the text stays fluent where 45% of the
+Japanese tokens are outside the list, so the target keeps its full head. Qwen4 also changes its text between two
+runs with the full head. Not adopted; worth another look if the PR lands upstream.
+
 ## Token generation with flash attention on Meteor Lake
 
 At long context the decode attention read the KV cache at about 11 GB/s (Qwen3.6, depth 16384: 16.6 of 66 ms per
