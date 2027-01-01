@@ -1122,6 +1122,9 @@ extern "C" {
     // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
 
     // Return values are the same as llama_decode()
+    // probe only: clears the LLAMA_PROBE_STEP counters
+    LLAMA_API void llama_probe_step_reset(void);
+
     LLAMA_API int32_t llama_process(
                                 struct llama_context * ctx,
                              enum llama_process_type   type,

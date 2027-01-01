@@ -2117,7 +2117,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
     }
 
+    // probe: LLAMA_PROBE_STEP=1, wall time inside draft()
+    double pr_prep = 0, pr_dec = 0, pr_smpl = 0, pr_tail = 0;
+    int64_t pr_calls = 0, pr_decs = 0;
+
     ~common_speculative_impl_draft_mtp() override {
+        if (getenv("LLAMA_PROBE_STEP") != nullptr) {
+            const double n = pr_calls > 0 ? (double) pr_calls : 1.0;
+            fprintf(stderr, "probe-draft calls=%lld decodes=%lld | ms per call: prep %.3f decode %.3f sample %.3f tail %.3f\n",
+                (long long) pr_calls, (long long) pr_decs, pr_prep / n, pr_dec / n, pr_smpl / n, pr_tail / n);
+        }
         auto * ctx_dft = this->params.ctx_dft;
         if (dev_rows) {
             llama_set_ctx_state_src(ctx_dft, nullptr);
@@ -2310,6 +2319,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+        const bool probe = getenv("LLAMA_PROBE_STEP") != nullptr;
+        int64_t pr_t = probe ? ggml_time_us() : 0;
+        auto pr_lap = [&](double & acc) { if (probe) { const int64_t t = ggml_time_us(); acc += (t - pr_t) / 1000.0; pr_t = t; } };
+        pr_calls++;
 
         batch.clear();
 
@@ -2370,7 +2383,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
+            pr_lap(pr_prep);
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            pr_lap(pr_dec);
+            pr_decs++;
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
@@ -2451,6 +2467,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
             }
 
+            pr_lap(pr_smpl);
             if (batch.size() == 0) {
                 break;
             }
@@ -2472,6 +2489,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 dp.result->clear();
             }
         }
+        pr_lap(pr_tail);
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {

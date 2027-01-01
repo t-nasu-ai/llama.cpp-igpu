@@ -172,6 +172,7 @@ int main(int argc, char ** argv) {
     double pr_draft = 0, pr_tgt = 0, pr_proc = 0, pr_sample = 0, pr_rest = 0;
     int64_t pr_steps = 0;
     int64_t pr_t = ggml_time_us();
+    if (probe) { llama_probe_step_reset(); }
     auto pr_lap = [&](double & acc) { const int64_t t = ggml_time_us(); acc += (t - pr_t) / 1000.0; pr_t = t; };
 
     while (true) {

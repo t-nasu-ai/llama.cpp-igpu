@@ -25,11 +25,12 @@
 
 // probe: LLAMA_PROBE_STEP=1 prints host time per context at exit
 struct llama_probe_acc {
-    double decode = 0, build = 0, inputs = 0, compute = 0, evwait = 0, sync = 0, nextn = 0;
+    double decode = 0, ubatch = 0, build = 0, inputs = 0, compute = 0, evwait = 0, sync = 0, nextn = 0;
     int64_t n_decode = 0, n_ubatch = 0, n_build = 0, n_sync = 0, n_nextn = 0, splits = 0;
 };
 static bool llama_probe_on() { static const bool v = getenv("LLAMA_PROBE_STEP") != nullptr; return v; }
 static std::map<const void *, llama_probe_acc> & llama_probe_map() { static std::map<const void *, llama_probe_acc> m; return m; }
+void llama_probe_step_reset(void) { for (auto & it : llama_probe_map()) { it.second = llama_probe_acc(); } }
 #define LLAMA_PROBE_T0(v) const int64_t v = llama_probe_on() ? ggml_time_us() : 0
 #define LLAMA_PROBE_ADD(field, t0) do { if (llama_probe_on()) { llama_probe_map()[this].field += (ggml_time_us() - (t0)) / 1000.0; } } while (0)
 #define LLAMA_PROBE_CNT(field) do { if (llama_probe_on()) { llama_probe_map()[this].field++; } } while (0)
@@ -720,11 +721,11 @@ llama_context::~llama_context() {
     if (llama_probe_on() && llama_probe_map().count(this)) {
         const auto & a = llama_probe_map()[this];
         const double n = a.n_decode > 0 ? (double) a.n_decode : 1.0;
-        fprintf(stderr, "probe-step ctx=%s decodes=%lld ubatches=%lld builds=%lld splits=%lld syncs=%lld nextn=%lld | ms total: decode %.1f build %.1f inputs %.1f compute %.1f evwait %.1f sync %.1f nextn %.1f | ms per decode: decode %.3f build %.3f inputs %.3f compute %.3f evwait %.3f\n",
+        fprintf(stderr, "probe-step ctx=%s decodes=%lld ubatches=%lld builds=%lld splits=%lld syncs=%lld nextn=%lld | ms total: decode %.1f ubatch %.1f build %.1f inputs %.1f compute %.1f evwait %.1f sync %.1f nextn %.1f | ms per decode: decode %.3f ubatch %.3f build %.3f inputs %.3f compute %.3f evwait %.3f\n",
             cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? "mtp" : "tgt",
             (long long) a.n_decode, (long long) a.n_ubatch, (long long) a.n_build, (long long) a.splits, (long long) a.n_sync, (long long) a.n_nextn,
-            a.decode, a.build, a.inputs, a.compute, a.evwait, a.sync, a.nextn,
-            a.decode / n, a.build / n, a.inputs / n, a.compute / n, a.evwait / n);
+            a.decode, a.ubatch, a.build, a.inputs, a.compute, a.evwait, a.sync, a.nextn,
+            a.decode / n, a.ubatch / n, a.build / n, a.inputs / n, a.compute / n, a.evwait / n);
     }
 
     // the MoE cache reads its counters from the devices
@@ -2204,6 +2205,10 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
+    struct probe_guard {
+        const void * ctx; int64_t t0;
+        ~probe_guard() { if (llama_probe_on()) { llama_probe_map()[ctx].ubatch += (ggml_time_us() - t0) / 1000.0; } }
+    } pg { this, llama_probe_on() ? ggml_time_us() : 0 };
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
