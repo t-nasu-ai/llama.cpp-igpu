@@ -867,7 +867,7 @@ public:
         // the scatter mask shape follows n_kv
         res &= n_kv              == idx->get_n_kv();
         res &= n_new             == mctx->get_n_kpool_new();
-        res &= n_group           == sel_group(params.cparams, params.ubatch);
+        res &= n_group           == sel_group(params.cparams, params.ubatch, idx->get_n_kv());
 
         return res;
     }
@@ -887,16 +887,18 @@ public:
     // the growing graphs of a prompt then re-plan it at every ubatch
     // with one sequence a prompt takes the n_kv-wide mask: a list holds 8 selections, mostly padding, and the Vulkan
     // kernels read all of it (Lunar Lake pp512 at depth 8192 / 32768: 1.65x / 1.32x; decode keeps the lists, 1.2x at
-    // 32768). LLAMA_QSA_PROMPT_ROWS=1 keeps the lists for prompts
-    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch) {
+    // 32768). LLAMA_QSA_PROMPT_ROWS=1 keeps the lists for prompts, LLAMA_QSA_PROMPT_ROWS=<n> from n cache cells on
+    // (Meteor Lake with the Xe-LPG row-list kernel: the lists win from about 16k)
+    static uint32_t sel_group(const llama_cparams & cparams, const llama_ubatch & ubatch, uint32_t n_kv) {
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
         if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
             return 1;
         }
-        static const bool prompt_rows = getenv("LLAMA_QSA_PROMPT_ROWS") != nullptr;
-        return cparams.n_seq_max == 1 && !prompt_rows ? 0 : 8;
+        static const char *   env      = getenv("LLAMA_QSA_PROMPT_ROWS");
+        static const uint32_t rows_min = env ? std::max(1, atoi(env)) : UINT32_MAX;
+        return cparams.n_seq_max == 1 && n_kv < rows_min ? 0 : 8;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
@@ -946,7 +948,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     inp->n_new = mctx_hyb->get_n_kpool_new();
     // the top blocks plus the tail
     inp->n_sel = kpool*std::min<uint32_t>(n_pool, hparams.indexer_top_k / kpool) + kpool - 1;
-    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch);
+    inp->n_group = llm_graph_input_kpool::sel_group(cparams, ubatch, inp->n_kv);
 
     inp->new_pool_idxs = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, inp->n_new);
     ggml_set_input(inp->new_pool_idxs);
