@@ -1041,6 +1041,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_fa_lpg256;
     vk_pipeline pipeline_fa_lpg512;
     vk_pipeline pipeline_fa_lpg_q8, pipeline_fa_lpg256_q8, pipeline_fa_lpg512_q8;
+    // K/V row lists (ggml_flash_attn_ext_rows)
+    vk_pipeline pipeline_fa_lpg_rows, pipeline_fa_lpg_q8_rows, pipeline_fa_lpg256_rows, pipeline_fa_lpg256_q8_rows;
     vk_pipeline pipeline_fa_lpg64, pipeline_fa_lpg64_q8;
     vk_pipeline pipeline_cvt_iq2_s_w8;
     vk_pipeline pipeline_cvt_iq3_s_w8;
