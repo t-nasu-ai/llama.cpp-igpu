@@ -835,6 +835,21 @@ d8192 / d32768 1.25x / 1.11x, tg64 1.11x / 1.07x; f16 with the lists 1.01x / 1.0
 baseline of that run was low (d8192 310 against 422 before), so the f16 gain needs another run before it becomes a
 recommendation.
 
+Block skip in the Xe FA prefill kernel (branch igpu-xe-fa-skip, 43f869604; not adopted): each workgroup scans the mask
+of its rows once and skips blocks of p_per_iter keys that are -inf for every row, as `flash_attn_lpg` does on Meteor
+Lake. `lunar-xe-fa-skip.ps1`: test-backend-ops FLASH_ATTN_EXT 6467/6467 with and without the skip, 6382/6467 with
+wrong blocks marked (`GGML_VK_XE_FA_SKIP_BREAK=1`). t/s, 2 rounds, skip / no skip:
+
+| model | test | ratio |
+|---|---|---|
+| Qwen4 | pp512 d0 / d8192 / d32768 | 0.974x / 0.953x / 0.997x |
+| Qwen3.6 UD-IQ3_S | pp512 d0 / pp2048 d0 / pp512 d8192 | 0.987x / 0.985x / 0.909x |
+| Qwen4 | tg64 d32768 (does not use the kernel: the noise) | 0.944x |
+
+A workgroup holds 16 tokens (8 on the coopmat tile after folding 8 heads), and the union of their QSA picks leaves
+almost no block empty; `flash_attn_lpg` holds 2 tokens. Fewer tokens per workgroup would cost the coopmat tile, so
+the deep prefill on Lunar Lake stays at the mask path (the b13418 speed).
+
 ## What the profiles say (Lunar Lake, tg)
 
 - Large dense mat-vecs (lm_head, big FFNs) reach about 100 GB/s of the ~136 GB/s theoretical bandwidth.
