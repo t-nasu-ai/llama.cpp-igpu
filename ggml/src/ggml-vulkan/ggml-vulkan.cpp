@@ -1821,6 +1821,10 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, c
         // Split QK along HSK into slices of 128 over qk_split * wg_row / tn subgroups; the partial scores
         // are added in shared memory. GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT=1 keeps QK on wg_row / tn subgroups.
         static const bool xe2_no_qk_split = getenv("GGML_VK_XE2_FA_PREFILL_NO_QK_SPLIT") != nullptr;
+        // blocks of p_per_iter keys that no query row of the workgroup sees are skipped (the mask is scanned first);
+        // GGML_VK_XE_FA_NO_SKIP=1 turns it off
+        static const bool xe_fa_no_skip = getenv("GGML_VK_XE_FA_NO_SKIP") != nullptr;
+        const uint32_t blk_words = pipeline_state.mask_enable && !xe_fa_no_skip ? 128 : 1;
 
         // returns false if the shape with the split does not fit; the shape without split is always taken
         auto try_shape = [&](uint32_t qk_split, uint32_t step_req) -> bool {
@@ -1880,11 +1884,11 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, c
             // Q shmem size check for prologue staging is safe to bypass:
             // 1. Prologue q staging shmem is released right after prologue, so it never overlaps other shmem sections
             // 2. Extreme large hsk one-time q staging is capped within shader (max_q_reg_staging = shmem_size / 2 / Wr)
-            shmem_sz = shmem_q_sz + shmem_reuse_sz + shmem_v_sz + shmem_p_sz + shmem_emf_sz;
+            shmem_sz = shmem_q_sz + shmem_reuse_sz + shmem_v_sz + shmem_p_sz + shmem_emf_sz + blk_words * sizeof(uint32_t);
             if (qk_split > 1) {
                 // partial scores of slices 1..qk_split-1 after the mask (16 byte aligned); Q staging in the prologue
                 shmem_sz = ROUNDUP_POW2(shmem_sz, 16) + (qk_split - 1) * wg_row * p_per_iter * sizeof(float);
-                shmem_sz = std::max(shmem_sz, (size_t) wg_sz * tk * sizeof(ggml_fp16_t));
+                shmem_sz = std::max(shmem_sz, (size_t) wg_sz * tk * sizeof(ggml_fp16_t) + blk_words * sizeof(uint32_t));
                 if (shmem_sz > device->properties.limits.maxComputeSharedMemorySize) {
                     return false;
                 }
@@ -1913,6 +1917,11 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, c
             if (pipeline_state.mask_enable) {
                 pipeline_flag |= 1 << 4;
             }
+            // probe: GGML_VK_XE_FA_SKIP_BREAK=1 marks the wrong blocks visible (the tests must fail)
+            static const bool xe_fa_skip_break = getenv("GGML_VK_XE_FA_SKIP_BREAK") != nullptr;
+            if (xe_fa_skip_break) {
+                pipeline_flag |= 1 << 5;
+            }
 
             params.workgroup_size = { wg_sz };
             params.subgroup_size = { sg_sz };
@@ -1921,6 +1930,7 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device& device, c
             params.prefill_params.wg_row = wg_row;
             params.prefill_params.gqa_fold = gqa_fold;
             params.prefill_params.qk_split = qk_split;
+            params.prefill_params.blk_words = blk_words;
             params.prefill_params.q_in_reg = q_in_reg;
             params.prefill_params.p_per_iter = p_per_iter;
             params.prefill_params.sg_col = sg_col;
@@ -4976,9 +4986,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
             std::vector<uint32_t> sc = { xe_fa_params.workgroup_size[0], xe_fa_params.prefill_params.wg_row, xe_fa_params.prefill_params.sg_col,
                                          pipeline_state.HSK, pipeline_state.HSV, pipeline_state.qk_ratio, xe_fa_params.prefill_params.p_per_iter,
-                                         xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.prefill_params.q_in_reg, shmem_sz, xe_fa_params.prefill_params.acc_count,
+                                         xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.prefill_params.q_in_reg,
+                                         // the pool leaves room for the visible-block bits
+                                         shmem_sz - xe_fa_params.prefill_params.blk_words * (uint32_t) sizeof(uint32_t), xe_fa_params.prefill_params.acc_count,
                                          xe_fa_params.prefill_params.pipeline_flag, xe_fa_params.subgroup_size[0], xe_fa_params.prefill_params.gqa_fold,
-                                         pipeline_state.bias_bins, xe_fa_params.prefill_params.qk_split };
+                                         pipeline_state.bias_bins, xe_fa_params.prefill_params.qk_split, xe_fa_params.prefill_params.blk_words };
             ggml_vk_create_pipeline(device, pipelines, "xe_fa_prefill", fa_prefill_cm1_len, fa_prefill_cm1_data, "main", 8, sizeof(vk_xe_fa_push_constants), { xe_fa_params.prefill_params.gqa_fold, xe_fa_params.prefill_params.wg_row / xe_fa_params.prefill_params.gqa_fold, 1 }, sc, 1, false, true, xe_fa_params.subgroup_size[0]);
         }
     }

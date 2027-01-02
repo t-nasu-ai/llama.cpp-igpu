@@ -1823,6 +1823,7 @@ struct vk_xe_fa_tuning_params {
         uint32_t acc_count;
         uint32_t pipeline_flag;
         uint32_t qk_split;
+        uint32_t blk_words; // words of the visible-block bits, 1 without the skip
     } prefill_params;
 
     struct {
