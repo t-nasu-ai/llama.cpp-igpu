@@ -1451,3 +1451,45 @@ Prompts with the n_kv-wide mask, decode with the lists (`qwen4-qsa-mask.ps1`, 6c
 
 tg64 at depth 8192 with the change: 10.30 and 13.42 in the two rounds (the lists 13.94 / 14.80); decode runs the same
 graph as before, so the first round is taken as noise. pp512 at depth 0 0.969x: 311.1 and 279.3 in the two rounds.
+
+## Qwen4 row lists on the Xe-LPG flash attention kernel
+
+Where the row-list attention spent its time (`qwen4-fa-probe.ps1`, branch igpu-qsa-fa-probe with
+`GGML_VK_PROBE_FA_LOG=1`): the lists went to the generic scalar kernel (Br 8, Bc 32, q8_0 read in place, the K/V copy
+is off on Xe-LPG), whose time follows the live cells (test-backend-ops at the Qwen4 prompt shape, 64 lists of 8
+tokens, 2048 kept cells per token, q8_0: 66.5 / 238.6 / 538.0 ms per call for 2304 / 8448 / 18432 live cells); the
+mask took `flash_attn_lpg`, which computed every block in range (245 ms at 33280 cells and 512 tokens).
+
+`flash_attn_lpg.comp` now reads the cache cell of each key from the list (KV_ROWS variants, head size 128 / 256, f16
+or q8_0 in place) and skips the blocks of 64 keys whose mask is -inf for every query of the workgroup (the mask is
+scanned once at the start; the mask path gets the skip too). lavapipe (width 512, `GGML_VK_LPG_FA=1`,
+`GGML_VK_FA_NO_KV_COPY=1`): row-list tests 186/186, 68 shapes on the new kernel (20 q8_0); a wrong cell or a wrong
+skip bit: 117/186. `mtl-lpg-rows.ps1` (d2452a87f), us per call, new kernel / generic:
+
+| case | q8_0 | f16 |
+|---|---|---|
+| list 18432, 2304 live | 23,853 / 63,688 (2.67x) | 12,959 / 70,354 (5.43x) |
+| list 18432, 8448 live | 73,215 / 235,874 (3.22x) | 51,104 / 247,355 (4.84x) |
+| list 18432, 18432 live | 157,129 / 509,892 (3.25x) | 115,439 / 537,604 (4.66x) |
+| list 2304, 2304 live | 18,816 / 66,019 (3.51x) | 11,928 / 64,688 (5.42x) |
+| mask, 33280 cells, 512 tokens (random mask) | 238,617 / 222,509 (0.93x) | 185,659 / 181,210 (0.98x) |
+
+A random mask leaves no block empty, so the skip only costs its scan there; the QSA mask of the model has empty
+blocks: pp512 at depth 32768 with the mask 150 t/s against 126 on the build without the skip. With the model (same
+run, 2 rounds), pp512 d8192 / d32768: lists 195 / 168, mask 222 / 150, lists on the generic kernel 144 / 116.
+
+Where to switch (`mtl-qsa-rows-min.ps1`, 41ced0cbc, 2 rounds rotating, -b 2048 -ub 512, t/s; the runs were noisy,
+r16k equals the mask below 16384 cells and still read 222 against 213):
+
+| test | mask | `LLAMA_QSA_PROMPT_ROWS=16384` | `=1` (lists) | mask, decode lists on the generic kernel |
+|---|---|---|---|---|
+| pp512 d8192 | 213.2 | 222.4 | 225.5 | 198.0 |
+| pp512 d16384 | 172.9 | 162.6 | 171.7 | 170.0 |
+| pp512 d32768 | 145.7 | 177.0 | 167.7 | 142.8 |
+| tg64 d0 | 14.61 | 14.90 | 15.14 | 14.22 |
+| tg64 d32768 | 11.80 | 11.94 | 12.35 | 12.38 |
+
+Equal at 16384, the lists 1.15-1.2x at 32768, so `LLAMA_QSA_PROMPT_ROWS=16384` on Meteor Lake. Decode on the new
+kernel: 11.8-12.4 against 12.4 (the rounds ranged 11.1-12.7), kept. On Lunar Lake the lists take the Xe decode kernel
+with f16 or the generic one with q8_0 and do not win (`qwen4-f16-lists.ps1`: f16 lists 1.01-1.02x of q8_0 with the
+mask at depth 8192 / 32768; see lunar-lake.md).

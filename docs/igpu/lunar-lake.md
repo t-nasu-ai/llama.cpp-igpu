@@ -826,6 +826,15 @@ With several sequences the lists stay (they skip the other sequences' cells of a
 `LLAMA_QSA_PROMPT_ROWS=1` restores the lists for prompts. A kernel that stops at the list's padding would let the lists
 win for prompts too.
 
+The row-list path on Lunar Lake (`qwen4-fa-probe.ps1`, `GGML_VK_PROBE_FA_LOG=1`): a list of 8 tokens counts as a decode
+shape, and with a q8_0 cache it takes the generic scalar kernel (Br 8, Bc 32, over the f16 copy of the cache);
+with an f16 cache the Xe decode kernel reads the lists. test-backend-ops at the Qwen4 prompt shape, ms per call, q8_0
+/ f16: list 18432 with 2304 live 49.8 / 31.2, 8448 live 146.9 / 65.3, 18432 live 351.1 / 108.8, list 2304 42.7 /
+10.4. With the model (`qwen4-f16-lists.ps1`, 2 rounds, t/s) against q8_0 with the mask: f16 with the mask pp512
+d8192 / d32768 1.25x / 1.11x, tg64 1.11x / 1.07x; f16 with the lists 1.01x / 1.02x, tg64 1.11x / 1.01x. The q8_0 mask
+baseline of that run was low (d8192 310 against 422 before), so the f16 gain needs another run before it becomes a
+recommendation.
+
 ## What the profiles say (Lunar Lake, tg)
 
 - Large dense mat-vecs (lm_head, big FFNs) reach about 100 GB/s of the ~136 GB/s theoretical bandwidth.

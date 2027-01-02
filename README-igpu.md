@@ -63,6 +63,7 @@ Everything here is in the Vulkan backend. Other backends are untouched.
 | Prefill, MoE, Xe-LPG (MMQ, register / int8 kernels) | the same epilogue (router weights, per-expert scale, ADD_ID biases) in the MUL_MAT_ID store of `mul_mmq.comp` and `mul_mmq_reg_id.comp`. GPU time per graph Gemma-4 26B-A4B pp512 -6%, Qwen3-Coder pp512 / pp2048 -6% / -4%, Qwen3.6 pp512 / pp2048 -1% / -5%, gpt-oss-20b -5% / -6% | measured on Meteor Lake |
 | Token generation, MMVQ | optional lane split: several rows per subgroup, a few lanes per row (`GGML_VK_MMVQ_LANES`); on by default only for IQ3_S MoE on Xe2 (8 lanes per row) | measured on Lunar Lake |
 | Qwen4 (QSA sparse attention) prefill, one sequence | since the rebase onto b13725 a prompt attended through row lists of the picked cells, one list per 8 tokens sized for 8 selections: mostly padding, which the Vulkan flash attention reads anyway (Lunar Lake pp512 at depth 8192 fell from about 410 to 270 t/s). Prompts now take the n_kv-wide mask of the builds up to b13418; decode and MTP drafts keep the lists (faster there at depth 32768). pp512 at depth 8192 / 32768: Lunar Lake 1.55x / 1.34x, Meteor Lake 1.43x / 1.21x; tg within the noise. `LLAMA_QSA_PROMPT_ROWS=1` keeps the lists for prompts (graph change, all backends) | measured on Meteor Lake and Lunar Lake |
+| Meteor Lake, flash attention over K/V row lists (Qwen4 QSA) | `flash_attn_lpg.comp` reads the cache cell of each key from the row list (head size 128 / 256, f16 or q8_0 in place) instead of the generic kernel, and skips blocks of 64 keys that no query of a workgroup sees (the mask path too). Per call at the Qwen4 prompt shape 2.7-3.5x (q8_0), 4.7-5.4x (f16); pp512 at depth 32768: mask 126 -> 146-150, lists 168-177 t/s. `LLAMA_QSA_PROMPT_ROWS=<n>` takes the lists for prompts from n cache cells; recommended on Meteor Lake: 16384. `GGML_VK_LPG_FA_ROWS=0` keeps the generic kernel | measured on Meteor Lake |
 
 Upstream already has integer dot MMQ for Q2_K..Q6_K, Q4_0/Q4_1/Q5_x/Q8_0, IQ1_S/IQ1_M, IQ2_XXS/IQ2_XS/IQ2_S, IQ3_S, IQ4_XS and MXFP4.
 
@@ -162,6 +163,9 @@ Meteor Lake, dense Q2_0 with MMVQ: Ternary Bonsai 2.5 27B tg128 6.03 -> 7.31 t/s
 Qwen4-35B-A3B UD-IQ4_NL prompts with the n_kv-wide mask instead of the row lists (the b13725 rebase had made them
 slower; `qwen4-qsa-mask.ps1`, 2 rounds, -b 2048 -ub 512): pp512 at depth 0 / 8192 / 32768 Lunar Lake 512 / 272 / 205 ->
 528 / 422 / 274 t/s, Meteor Lake 305 / 156 / 115 -> 295 / 223 / 139; tg64 within the noise.
+Meteor Lake, Qwen4 row lists on the Xe-LPG kernel with `LLAMA_QSA_PROMPT_ROWS=16384` (`mtl-qsa-rows-min.ps1`, 2 rounds,
+noisy): pp512 at depth 8192 / 16384 / 32768 222 / 163 / 177 t/s against the mask 213 / 173 / 146 of the same build
+(the igpu before: about 214 / - / 126); tg64 at depth 32768 11.8-12.4 against 12.4 with the generic kernel.
 
 Changes since 2026-12-04:
 
@@ -239,6 +243,9 @@ at 9-15 TOPS dense; the upstream int8 XMX shader gives wrong results or is slowe
   closer at short context (pp2048 `-ub 2048`: Qwen3-Coder 323 / 368, gpt-oss 293 / 352, Qwen3.6 316 / 314, Gemma-4
   343 / 339 t/s `-fa 0` / `-fa 1`). Not on Lunar Lake: SOFT_MAX is fast there without the pool, and the t/s
   differences were within the noise (see lunar-lake.md).
+- Meteor Lake, Qwen4 (QSA): `$env:LLAMA_QSA_PROMPT_ROWS=16384`, so prompts at a depth of 16k or more go through the
+  K/V row lists on `flash_attn_lpg` (pp512 at depth 32768 1.15-1.2x against the mask, equal at 16384). Not on Lunar
+  Lake: there the lists take a slower kernel and the mask (the default) is faster at every depth.
 - Meteor Lake, flash attention: on (`-fa 1`, the default) for every model measured, with an f16 or a q8_0 cache,
   since the prefill kernel `flash_attn_lpg.comp` covers head size 64, 128, 256 and 512 (pp512 at depth 16384, `-fa 1`
   / `-fa 0`: Qwen3.6 213-225 / 165-167 t/s, Gemma-4 231 / 179, gpt-oss 197.5 / 78.5 with tg32 18.3 / 15.5). The tables

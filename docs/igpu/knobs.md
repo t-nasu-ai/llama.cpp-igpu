@@ -38,6 +38,10 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
 - `GGML_VK_LPG_FA=0` / `=1`: prefill flash attention kernel for head size 128, 256 and 512 with f16 K/V or a q8_0 cache
   through an f16 copy (`flash_attn_lpg.comp`)
   off / on (default: on on Xe-LPG)
+- `GGML_VK_LPG_FA_ROWS=0`: K/V row lists (Qwen4 QSA) stay on the generic flash attention kernel instead of
+  `flash_attn_lpg` (Meteor Lake; 2.7-5.4x slower per call)
+- `GGML_VK_FA_NO_KV_COPY=1`: flash attention reads K/V in place on any device, no f16 or compacted copy (to test the
+  in-place kernels, e.g. the q8_0 row lists on lavapipe with `GGML_VK_LPG_FA=1`)
 - `GGML_VK_LPG_FA_MIN_N=<n>`: tokens from which `flash_attn_lpg` runs with an f16 cache (default: 1, with 2 query heads
   per KV head: 2)
 - `GGML_VK_LPG_FA_Q8_COPY_N=<n>`: a q8_0 cache is read directly by `flash_attn_lpg_q8` below n tokens and goes
@@ -87,8 +91,9 @@ Environment variables read by the Vulkan backend of this fork. They are for A/B 
 
 - `LLAMA_GPT_OSS_DOWN_F16ACC=1` (read by llama.cpp, not the backend): gpt-oss MoE down projection without the f32
   accumulator request (old behavior; nan on Lunar Lake)
-- `LLAMA_QSA_PROMPT_ROWS=1` (read by llama.cpp): Qwen4 prompts attend through the K/V row lists again instead of the
-  n_kv-wide mask (one sequence; Lunar Lake pp512 at depth 8192 0.65x). `LLAMA_KV_ROWS_DISABLE=1` (upstream) takes the
+- `LLAMA_QSA_PROMPT_ROWS=1` / `=<n>` (read by llama.cpp): Qwen4 prompts attend through the K/V row lists instead of the
+  n_kv-wide mask, always (`1`) or from n cache cells on (one sequence; Lunar Lake pp512 at depth 8192 0.65x with `1`;
+  Meteor Lake with the Xe-LPG row-list kernel: 16384 recommended). `LLAMA_KV_ROWS_DISABLE=1` (upstream) takes the
   mask for decode too (tg at depth 32768 0.83x on Lunar Lake)
 
 PowerShell keeps environment variables for the whole session: remove them (`Remove-Item Env:NAME`) before
